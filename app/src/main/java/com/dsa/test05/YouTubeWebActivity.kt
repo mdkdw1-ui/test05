@@ -2,7 +2,9 @@ package com.dsa.test05
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -28,6 +30,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import android.widget.FrameLayout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -73,6 +77,13 @@ class YouTubeWebActivity : AppCompatActivity() {
     private var destroyed: Boolean = false
     private var loginDialogShowing: Boolean = false
     private var errorVisible: Boolean = false
+
+    // 전체화면 비디오(WebChromeClient.onShowCustomView) 상태
+    private var fullscreenView: View? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var fullscreenContainer: FrameLayout? = null
+    private var savedOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    private var qualityBoostAttempts: Int = 0
 
     private val playlistIds = ArrayList<String>()
     private val playlistTitles = ArrayList<String>()
@@ -222,6 +233,11 @@ class YouTubeWebActivity : AppCompatActivity() {
                         }
                         startProgressPolling()
                     }
+                    // 깨끗한 재생 화면: 추천·댓글·쇼츠·배너 숨김 + 최고 화질 자동 선택
+                    if (isPlaybackPage(url)) {
+                        injectCleanMode(0)
+                        startQualityBoost()
+                    }
                 }
                 val pageTitle = view.title
                 if (!collectStarted && !pageTitle.isNullOrBlank()) {
@@ -256,6 +272,19 @@ class YouTubeWebActivity : AppCompatActivity() {
             override fun onProgressChanged(view: WebView, newProgress: Int) {
                 progress.progress = newProgress
                 progress.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+            }
+
+            override fun onShowCustomView(view: View, callback: CustomViewCallback) {
+                if (destroyed) {
+                    callback.onCustomViewHidden()
+                    return
+                }
+                enterFullscreen(view, callback)
+            }
+
+            override fun onHideCustomView() {
+                if (destroyed) return
+                exitFullscreen()
             }
         }
 
@@ -302,6 +331,11 @@ class YouTubeWebActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                // 전체화면 비디오가 떠 있으면 먼저 전체화면을 해제합니다.
+                if (fullscreenView != null) {
+                    exitFullscreen()
+                    return
+                }
                 if (collectStarted) {
                     AlertDialog.Builder(this@YouTubeWebActivity)
                         .setTitle("수집 중지")
@@ -355,9 +389,132 @@ class YouTubeWebActivity : AppCompatActivity() {
         controller.isAppearanceLightNavigationBars = !night
     }
 
+    // ---------------------------------------------------------------- 전체화면 비디오
+
+    /** 유튜브 웹 플레이어의 전체화면 비디오 뷰를 화면 전체 컨테이너에 올리고 가로·몰입 모드로 전환합니다. */
+    private fun enterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback) {
+        if (fullscreenView != null) {
+            callback.onCustomViewHidden()
+            return
+        }
+        fullscreenView = view
+        fullscreenCallback = callback
+        savedOrientation = requestedOrientation
+        val content = findViewById<ViewGroup>(android.R.id.content)
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        try {
+            (view.parent as? ViewGroup)?.removeView(view)
+            container.addView(
+                view,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+            content.addView(container)
+        } catch (_: Exception) {
+        }
+        fullscreenContainer = container
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    /** 전체화면 비디오 뷰를 제거하고 원래 화면·방향·시스템 바로 돌립니다. */
+    private fun exitFullscreen() {
+        val container = fullscreenContainer
+        val view = fullscreenView
+        fullscreenView = null
+        fullscreenContainer = null
+        try {
+            if (view != null && view.parent === container) container?.removeView(view)
+            (container?.parent as? ViewGroup)?.removeView(container)
+        } catch (_: Exception) {
+        }
+        val callback = fullscreenCallback
+        fullscreenCallback = null
+        try {
+            callback?.onCustomViewHidden()
+        } catch (_: Exception) {
+        }
+        requestedOrientation = savedOrientation
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.show(WindowInsetsCompat.Type.systemBars())
+        applySystemBarAppearance()
+    }
+
+    // ---------------------------------------------------------------- 깨끗한 재생 모드
+
+    private fun isPlaybackPage(url: String): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        return lower.contains("youtube.com/watch") ||
+            lower.contains("youtube.com/shorts/") ||
+            lower.contains("youtube.com/live/")
+    }
+
+    /**
+     * 추천 동영상·관련 동영상·쇼츠·댓글·상단 바·하단 내비게이션·플레이어 추천 카드를 CSS 로 숨깁니다.
+     * 페이지 전환이 늦게 반영될 수 있어 몇 회 반복 주입합니다.
+     */
+    private fun injectCleanMode(attempt: Int) {
+        if (destroyed || collectMode) return
+        if (!isPlaybackPage(currentUrl)) return
+        try {
+            webView.evaluateJavascript(CLEAN_MODE_JS, null)
+        } catch (_: Exception) {
+        }
+        if (attempt < CLEAN_MODE_INJECTIONS - 1) {
+            val session = collectSession
+            handler.postDelayed({
+                if (destroyed || collectMode || session != collectSession) return@postDelayed
+                injectCleanMode(attempt + 1)
+            }, 1400L)
+        }
+    }
+
+    /** 재생이 시작되면 유튜브 플레이어에 최고 화질을 몇 차례 요청합니다(실패해도 조용히 무시). */
+    private fun startQualityBoost() {
+        if (destroyed || collectMode) return
+        qualityBoostAttempts = 0
+        handler.removeCallbacks(qualityBoostRunnable)
+        handler.postDelayed(qualityBoostRunnable, 1200L)
+    }
+
+    private val qualityBoostRunnable = object : Runnable {
+        override fun run() {
+            if (destroyed || collectMode) return
+            if (!isPlaybackPage(currentUrl)) return
+            if (qualityBoostAttempts >= QUALITY_BOOST_MAX_ATTEMPTS) return
+            qualityBoostAttempts++
+            try {
+                webView.evaluateJavascript(QUALITY_BOOST_JS, null)
+            } catch (_: Exception) {
+            }
+            if (qualityBoostAttempts < QUALITY_BOOST_MAX_ATTEMPTS) {
+                handler.postDelayed(this, 1500L)
+            }
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applySystemBarAppearance()
+        // 전체화면 비디오 중에는 방향이 바뀌어도 시스템 바를 다시 숨깁니다.
+        if (fullscreenView != null) {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     private fun toast(message: String) {
@@ -978,6 +1135,12 @@ class YouTubeWebActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         destroyed = true
+        if (fullscreenView != null) {
+            try {
+                exitFullscreen()
+            } catch (_: Exception) {
+            }
+        }
         handler.removeCallbacksAndMessages(null)
         stopProgressPolling()
         try {
@@ -1010,5 +1173,60 @@ class YouTubeWebActivity : AppCompatActivity() {
         const val MY_VIDEOS_URL = "https://m.youtube.com/feed/you"
         const val LOGIN_URL =
             "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fm.youtube.com%2Ffeed%2Fyou"
+
+        private const val CLEAN_MODE_INJECTIONS = 4
+        private const val QUALITY_BOOST_MAX_ATTEMPTS = 8
+
+        /** 재생 모드에서 추천/관련 영상/쇼츠/댓글/배너/하단 내비게이션을 숨기는 CSS 주입. */
+        private val CLEAN_MODE_JS = """
+            (function(){
+              try {
+                var id='test05-clean-style';
+                if(!document.getElementById(id)){
+                  var st=document.createElement('style');
+                  st.id=id;
+                  st.type='text/css';
+                  st.textContent=[
+                    'ytd-watch-next-secondary-results-renderer,#secondary,#related,ytd-compact-video-renderer,',
+                    'ytd-item-section-renderer,ytd-reel-shelf-renderer,ytd-rich-shelf-renderer,ytd-rich-grid-renderer,',
+                    'ytd-watch-flexy #secondary,ytd-watch-flexy ytd-watch-metadata,ytd-watch-flexy #below,',
+                    'ytm-item-section-renderer,ytm-compact-video-renderer,ytm-video-with-context-renderer,ytm-reel-shelf-renderer,',
+                    'ytm-rich-item-renderer,ytm-rich-section-renderer,ytm-shorts-lockup-view-model,ytm-shorts-lockup-view-model-v2,',
+                    'ytd-comments,ytd-comment-thread-renderer,#comments,ytm-comments-entry-point-header-renderer,ytm-comment-thread-renderer,',
+                    'ytm-watch-metadata-renderer,ytm-comment-section-renderer,',
+                    'ytd-merch-shelf-renderer,ytd-donation-shelf-renderer,ytd-info-panel-content-renderer,',
+                    '#masthead-container,ytd-masthead,ytm-mobile-topbar-renderer,ytd-mini-guide-renderer,ytd-guide-renderer,#guide,',
+                    'ytm-pivot-bar-renderer,ytm-bottom-navigation-bar,tp-yt-app-header,ytd-app #frosted-glass,',
+                    '.ytp-ce-element,.ytp-endscreen-content,.ytp-pause-overlay,.ytp-suggested-action,.ytp-cards-teaser,.ytp-watermark,',
+                    '.ytp-autonav-endscreen-upnext-container,.ytp-autonav-endscreen-upnext-header,.ytp-scroll-min,',
+                    '#chips-wrapper,ytd-watch-info-text,ytd-video-primary-info-renderer',
+                    '{display:none !important;}',
+                    'ytd-watch-flexy #columns,ytd-watch-flexy #primary,ytd-watch-flexy #primary-inner{max-width:100% !important;width:100% !important;padding:0 !important;}'
+                  ].join('');
+                  (document.head||document.documentElement).appendChild(st);
+                }
+              } catch(e) {}
+            })()
+        """.trimIndent()
+
+        /** 유튜브 플레이어에 최고 화질(가용 목록 첫 번째)을 반복 요청. */
+        private val QUALITY_BOOST_JS = """
+            (function(){
+              try {
+                var mp=document.getElementById('movie_player')||document.querySelector('.html5-video-player');
+                if(!mp||typeof mp.getAvailableQualityLevels!=='function') return 'no';
+                var v=document.querySelector('video');
+                if(!v) return 'no';
+                var levels=mp.getAvailableQualityLevels();
+                if(!levels||!levels.length) return 'no';
+                var best=levels[0];
+                try { if(typeof mp.setPlaybackQualityRange==='function') mp.setPlaybackQualityRange(best,best); } catch(e1){}
+                try { if(typeof mp.setPlaybackQuality==='function') mp.setPlaybackQuality(best); } catch(e2){}
+                var cur='';
+                try { if(typeof mp.getPlaybackQuality==='function') cur=mp.getPlaybackQuality(); } catch(e3){}
+                return JSON.stringify({best:cur===best,current:cur});
+              } catch(e) { return 'no'; }
+            })()
+        """.trimIndent()
     }
 }

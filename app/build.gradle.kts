@@ -20,8 +20,8 @@ defaultConfig {
 applicationId = "com.dsa.test05"
 minSdk = 26
 targetSdk = 35
-versionCode = 111
-versionName = "1.11"
+versionCode = 112
+versionName = "1.12"
 }
 
 signingConfigs {
@@ -72,6 +72,9 @@ implementation("androidx.core:core-ktx:1.13.1")
 implementation("androidx.appcompat:appcompat:1.7.0")
 implementation("com.google.android.material:material:1.12.0")
 implementation("androidx.recyclerview:recyclerview:1.3.2")
+// v1.12: 네이티브 ExoPlayer(Media3) 재생 — 분리 비디오+오디오 MergingMediaSource 재생
+implementation("androidx.media3:media3-exoplayer:1.3.1")
+implementation("androidx.media3:media3-ui:1.3.1")
 testImplementation("junit:junit:4.13.2")
 testImplementation("org.json:json:20240303")
 }

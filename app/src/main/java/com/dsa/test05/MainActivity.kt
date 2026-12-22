@@ -1161,6 +1161,7 @@ class MainActivity : AppCompatActivity() {
     private fun showVideoMenu(video: TravelVideo) {
         val options = mutableListOf<Pair<String, () -> Unit>>()
         options.add("▶ 앱에서 재생" to { openVideoInAppPlaylist(video) })
+        options.add("🌐 웹에서 재생" to { openVideoInWebPlaylist(video) })
         options.add("유튜브 앱으로 열기" to { openVideoExternal(video) })
         options.add(
             (if (video.watched) "○ 시청 완료 해제" else "✓ 시청 완료 표시") to { toggleWatched(video) }
@@ -1277,6 +1278,33 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openVideoInAppPlaylist(video: TravelVideo) {
+        val url = YouTubeUtils.watchUrl(video.videoId, video.url)
+        if (url.isBlank()) {
+            toast("재생할 수 있는 주소가 없습니다")
+            return
+        }
+        val list = displayedVideos.ifEmpty { listOf(video) }
+        val ids = ArrayList<String>(list.size)
+        val titles = ArrayList<String>(list.size)
+        list.forEach {
+            ids.add(it.videoId)
+            titles.add(it.title)
+        }
+        val index = list.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
+        // v1.12: 앱 안에서는 ExoPlayer(VideoPlayerActivity)로 먼저 깨끗하게 재생하고,
+        // 막히면 자동으로 깨끗한 웹 재생(YouTubeWebActivity)으로 전환합니다.
+        startActivity(
+            Intent(this, VideoPlayerActivity::class.java)
+                .putExtra(YouTubeWebActivity.EXTRA_URL, url)
+                .putExtra(YouTubeWebActivity.EXTRA_TITLE, video.title)
+                .putExtra(YouTubeWebActivity.EXTRA_VIDEO_ID, video.videoId)
+                .putStringArrayListExtra(YouTubeWebActivity.EXTRA_PLAYLIST_IDS, ids)
+                .putStringArrayListExtra(YouTubeWebActivity.EXTRA_PLAYLIST_TITLES, titles)
+                .putExtra(YouTubeWebActivity.EXTRA_PLAYLIST_INDEX, index)
+        )
+    }
+
+    private fun openVideoInWebPlaylist(video: TravelVideo) {
         val url = YouTubeUtils.watchUrl(video.videoId, video.url)
         if (url.isBlank()) {
             toast("재생할 수 있는 주소가 없습니다")
