@@ -5,7 +5,9 @@ import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
 import android.widget.ImageView
+import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URLEncoder
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -81,6 +83,35 @@ object YouTubeUtils {
             null
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    /** 공개·일부공개 영상의 제목을 oEmbed로 가져옵니다. 비공개 영상은 실패해 null을 돌려줍니다. */
+    fun fetchTitle(videoId: String, callback: (String?) -> Unit) {
+        if (videoId.isBlank()) {
+            callback(null)
+            return
+        }
+        executor.execute {
+            var title: String? = null
+            var conn: HttpURLConnection? = null
+            try {
+                val watch = URLEncoder.encode("https://www.youtube.com/watch?v=$videoId", "UTF-8")
+                conn = (URL("https://www.youtube.com/oembed?url=$watch&format=json")
+                    .openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                }
+                if (conn.responseCode == 200) {
+                    val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    title = JSONObject(raw).optString("title").takeIf { it.isNotBlank() }
+                }
+            } catch (_: Exception) {
+                title = null
+            } finally {
+                conn?.disconnect()
+            }
+            mainHandler.post { callback(title) }
         }
     }
 }

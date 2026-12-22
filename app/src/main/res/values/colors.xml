@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_navy">#123B5C</color>
+    <color name="brand_teal">#0E7C7B</color>
+    <color name="brand_teal_dark">#0A5E5D</color>
+    <color name="brand_sand">#F4EFE6</color>
+    <color name="brand_card">#FFFFFF</color>
+    <color name="brand_private">#B3261E</color>
+</resources>

@@ -38,11 +38,13 @@ data class TravelVideo(
     val title: String,
     val memo: String = "",
     val recordedDate: String = "",
+    val isPrivate: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("folderId", folderId); put("url", url); put("videoId", videoId)
-        put("title", title); put("memo", memo); put("recordedDate", recordedDate); put("createdAt", createdAt)
+        put("title", title); put("memo", memo); put("recordedDate", recordedDate)
+        put("isPrivate", isPrivate); put("createdAt", createdAt)
     }
     companion object {
         fun fromJson(obj: JSONObject): TravelVideo = TravelVideo(
@@ -53,6 +55,7 @@ data class TravelVideo(
             title = obj.optString("title", ""),
             memo = obj.optString("memo", ""),
             recordedDate = obj.optString("recordedDate", ""),
+            isPrivate = obj.optBoolean("isPrivate", false),
             createdAt = obj.optLong("createdAt", System.currentTimeMillis())
         )
     }

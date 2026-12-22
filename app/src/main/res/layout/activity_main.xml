@@ -1,68 +1,227 @@
+<?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-xmlns:app="http://schemas.android.com/apk/res-auto"
-android:id="@+id/rootLayout"
-android:layout_width="match_parent"
-android:layout_height="match_parent">
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/rootLayout"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
 
-<LinearLayout android:layout_height="match_parent" android:layout_width="match_parent" android:orientation="vertical">
-
-    <TextView android:id="@+id/titleText" android:layout_height="wrap_content" android:layout_width="match_parent" android:text="여행 동영상 정리" android:textAppearance="?attr/textAppearanceHeadlineSmall" android:textStyle="bold"/>
-
-    <HorizontalScrollView android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent" android:scrollbars="none">
-
-        <com.google.android.material.chip.ChipGroup
-            android:id="@+id/chipGroupFolders"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            app:singleLine="true"
-            app:singleSelection="true" />
-    </HorizontalScrollView>
-
-    <LinearLayout android:layout_height="wrap_content" android:layout_marginTop="6dp" android:layout_width="match_parent" android:orientation="horizontal">
-
-        <Button android:id="@+id/btnAddFolder" android:layout_height="wrap_content" android:layout_weight="1" android:layout_width="0dp" android:text="폴더+" style="@style/Widget.Material3.Button.TonalButton"/>
-
-        <Button android:id="@+id/btnEditFolder" android:layout_height="wrap_content" android:layout_width="wrap_content" android:text="수정" style="@style/Widget.Material3.Button.TextButton"/>
-
-        <Button android:id="@+id/btnDeleteFolder" android:layout_height="wrap_content" android:layout_width="wrap_content" android:text="삭제" style="@style/Widget.Material3.Button.TextButton"/>
-
-        <Button android:id="@+id/btnShareFolder" android:layout_height="wrap_content" android:layout_width="wrap_content" android:text="공유" style="@style/Widget.Material3.Button.TextButton"/>
-    </LinearLayout>
-
-    <LinearLayout android:gravity="center_vertical" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:layout_width="match_parent" android:orientation="horizontal">
-
-        <EditText android:hint="제목·메모·날짜 검색" android:id="@+id/searchEdit" android:inputType="text" android:layout_height="wrap_content" android:layout_weight="1" android:layout_width="0dp" android:maxLines="1"/>
-
-        <Button android:id="@+id/sortButton" android:layout_height="wrap_content" android:layout_marginStart="8dp" android:layout_width="wrap_content" android:text="최신순" style="@style/Widget.Material3.Button.OutlinedButton"/>
-    </LinearLayout>
-
-    <LinearLayout android:layout_height="wrap_content" android:layout_marginTop="4dp" android:layout_width="match_parent" android:orientation="horizontal">
-
-        <Button android:id="@+id/btnBackup" android:layout_height="wrap_content" android:layout_weight="1" android:layout_width="0dp" android:text="백업 내보내기" style="@style/Widget.Material3.Button.OutlinedButton"/>
-
-        <Button android:id="@+id/btnRestore" android:layout_height="wrap_content" android:layout_marginStart="8dp" android:layout_weight="1" android:layout_width="0dp" android:text="백업 가져오기" style="@style/Widget.Material3.Button.OutlinedButton"/>
-    </LinearLayout>
-
-    <TextView android:gravity="center" android:id="@+id/emptyText" android:layout_height="wrap_content" android:layout_width="match_parent" android:padding="24dp" android:text="등록된 여행 동영상이 없습니다. 아래 + 버튼이나 유튜브 공유로 추가해 보세요." android:visibility="gone"/>
-
-    <androidx.recyclerview.widget.RecyclerView
-        android:id="@+id/recyclerVideos"
+    <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_marginTop="8dp"
-        android:layout_weight="1"
-        android:clipToPadding="false"
-        android:paddingBottom="88dp" />
-</LinearLayout>
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
-<com.google.android.material.floatingactionbutton.FloatingActionButton
-    android:id="@+id/fabAddVideo"
-    android:layout_width="wrap_content"
-    android:layout_height="wrap_content"
-    android:layout_gravity="bottom|end"
-    android:layout_margin="16dp"
-    android:contentDescription="동영상 추가"
-    app:srcCompat="@android:drawable/ic_input_add" />
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            app:cardBackgroundColor="@color/brand_navy"
+            app:cardCornerRadius="20dp"
+            app:cardElevation="4dp">
 
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="18dp">
 
+                <TextView
+                    android:id="@+id/titleText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="✈ 여행 동영상 정리"
+                    android:textAppearance="?attr/textAppearanceHeadlineSmall"
+                    android:textColor="#FFFFFF"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/statsText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="여행 0개 · 동영상 0개"
+                    android:textAppearance="?attr/textAppearanceBodyMedium"
+                    android:textColor="#CDECEB" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnYouTubeLogin"
+                        style="@style/Widget.Material3.Button"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
+                        android:layout_weight="1"
+                        android:backgroundTint="@color/brand_teal"
+                        android:text="▶ 유튜브 로그인"
+                        android:textColor="#FFFFFF" />
+
+                    <Button
+                        android:id="@+id/btnMyVideos"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:strokeColor="#FFFFFF"
+                        android:text="내 비공개 영상"
+                        android:textColor="#FFFFFF" />
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:scrollbars="none">
+
+            <com.google.android.material.chip.ChipGroup
+                android:id="@+id/chipGroupFolders"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:chipSpacingHorizontal="6dp"
+                app:singleLine="true"
+                app:singleSelection="true" />
+        </HorizontalScrollView>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnAddFolder"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="+ 여행 폴더" />
+
+            <Button
+                android:id="@+id/btnEditFolder"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="수정" />
+
+            <Button
+                android:id="@+id/btnDeleteFolder"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="삭제" />
+
+            <Button
+                android:id="@+id/btnShareFolder"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="공유" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <com.google.android.material.textfield.TextInputLayout
+                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                app:boxCornerRadiusBottomEnd="14dp"
+                app:boxCornerRadiusBottomStart="14dp"
+                app:boxCornerRadiusTopEnd="14dp"
+                app:boxCornerRadiusTopStart="14dp"
+                app:hintEnabled="false">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/searchEdit"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:hint="🔍 제목·메모·날짜 검색"
+                    android:inputType="text"
+                    android:maxLines="1" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <Button
+                android:id="@+id/sortButton"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="최신순" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <com.google.android.material.chip.Chip
+                android:id="@+id/chipPrivateOnly"
+                style="@style/Widget.Material3.Chip.Filter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checkable="true"
+                android:text="🔒 비공개만" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <Button
+                android:id="@+id/btnBackup"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="백업 내보내기" />
+
+            <Button
+                android:id="@+id/btnRestore"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="가져오기" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/emptyText"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:padding="28dp"
+            android:text="등록된 여행 동영상이 없습니다.\n아래 + 버튼이나 유튜브 공유로 추가해 보세요."
+            android:textAppearance="?attr/textAppearanceBodyLarge"
+            android:visibility="gone" />
+
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/recyclerVideos"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_marginTop="6dp"
+            android:layout_weight="1"
+            android:clipToPadding="false"
+            android:paddingBottom="96dp" />
+    </LinearLayout>
+
+    <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+        android:id="@+id/fabAddVideo"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_margin="16dp"
+        android:contentDescription="동영상 추가"
+        android:text="+ 동영상 추가"
+        app:backgroundTint="@color/brand_teal"
+        app:icon="@android:drawable/ic_input_add"
+        app:iconTint="#FFFFFF" />
 </FrameLayout>

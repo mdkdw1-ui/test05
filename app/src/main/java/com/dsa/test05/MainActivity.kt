@@ -19,6 +19,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.CheckBox
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -28,7 +29,8 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
-import com.google.android.material.floatingactionbutton.FloatingActionButton
+import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+import com.google.android.material.snackbar.Snackbar
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,11 +40,13 @@ class MainActivity : AppCompatActivity() {
     private var selectedFolderId: String? = null
     private var sortMode: SortMode = SortMode.DATE_DESC
     private var searchQuery: String = ""
+    private var privateOnly: Boolean = false
 
     private lateinit var chipGroup: ChipGroup
     private lateinit var recycler: RecyclerView
     private lateinit var emptyText: TextView
     private lateinit var sortButton: Button
+    private lateinit var statsText: TextView
     private lateinit var adapter: VideoAdapter
 
     private val exportLauncher = registerForActivityResult(
@@ -104,6 +108,7 @@ class MainActivity : AppCompatActivity() {
         recycler = findViewById(R.id.recyclerVideos)
         emptyText = findViewById(R.id.emptyText)
         sortButton = findViewById(R.id.sortButton)
+        statsText = findViewById(R.id.statsText)
 
         adapter = VideoAdapter(
             onClick = { video -> openVideo(video) },
@@ -114,6 +119,16 @@ class MainActivity : AppCompatActivity() {
         recycler.layoutManager = LinearLayoutManager(this)
         recycler.adapter = adapter
 
+        findViewById<Button>(R.id.btnYouTubeLogin).setOnClickListener {
+            openYouTubeWeb(YouTubeWebActivity.LOGIN_URL, "유튜브 로그인")
+        }
+        findViewById<Button>(R.id.btnMyVideos).setOnClickListener {
+            openYouTubeWeb(YouTubeWebActivity.MY_VIDEOS_URL, "내 비공개 영상")
+        }
+        findViewById<Chip>(R.id.chipPrivateOnly).setOnCheckedChangeListener { _, checked ->
+            privateOnly = checked
+            refreshVideos()
+        }
         findViewById<Button>(R.id.btnAddFolder).setOnClickListener { showFolderDialog(null) }
         findViewById<Button>(R.id.btnEditFolder).setOnClickListener {
             currentFolder()?.let { showFolderDialog(it) } ?: toast("폴더가 없습니다")
@@ -126,7 +141,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnRestore).setOnClickListener {
             importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
         }
-        findViewById<FloatingActionButton>(R.id.fabAddVideo).setOnClickListener {
+        findViewById<ExtendedFloatingActionButton>(R.id.fabAddVideo).setOnClickListener {
             showVideoDialog(null, "")
         }
         sortButton.setOnClickListener {
@@ -216,7 +231,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshVideos() {
+        val privateCount = videos.count { it.isPrivate }
+        statsText.text = "여행 ${folders.size}개 · 동영상 ${videos.size}개" +
+            if (privateCount > 0) " · 🔒 비공개 ${privateCount}개" else ""
         var list = videos.filter { it.folderId == selectedFolderId }
+        if (privateOnly) list = list.filter { it.isPrivate }
         if (searchQuery.isNotBlank()) {
             val q = searchQuery.lowercase()
             list = list.filter {
@@ -318,9 +337,27 @@ class MainActivity : AppCompatActivity() {
             return edit
         }
         val urlEdit = field("유튜브 링크", existing?.url ?: prefillUrl)
-        val titleEdit = field("제목", existing?.title ?: "")
+        val pasteButton = Button(this).apply {
+            text = "클립보드에서 링크 붙여넣기"
+            setOnClickListener {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = clipboard.primaryClip
+                val text = if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0).coerceToText(this@MainActivity)?.toString().orEmpty()
+                } else ""
+                val url = YouTubeUtils.extractUrlFromSharedText(text)
+                if (url.isNotBlank()) urlEdit.setText(url) else toast("클립보드에 링크가 없습니다")
+            }
+        }
+        container.addView(pasteButton)
+        val titleEdit = field("제목 (비우면 자동으로 가져옵니다)", existing?.title ?: "")
         val memoEdit = field("메모", existing?.memo ?: "")
         val dateEdit = field("촬영 날짜 (예: 2026.05.01)", existing?.recordedDate ?: "")
+        val privateCheck = CheckBox(this).apply {
+            text = "🔒 비공개 영상 (내 계정으로 로그인해야 보입니다)"
+            isChecked = existing?.isPrivate ?: false
+        }
+        container.addView(privateCheck)
 
         AlertDialog.Builder(this)
             .setTitle(if (existing == null) "동영상 추가" else "동영상 수정")
@@ -332,34 +369,57 @@ class MainActivity : AppCompatActivity() {
                     return@setPositiveButton
                 }
                 val videoId = YouTubeUtils.extractVideoId(url)
-                val title = titleEdit.text.toString().trim()
-                    .ifBlank { if (videoId.isNotBlank()) "여행 동영상 $videoId" else "여행 동영상" }
+                if (existing == null && videoId.isNotBlank() &&
+                    videos.any { it.videoId == videoId && it.folderId == selectedFolderId }
+                ) {
+                    toast("이미 이 여행에 등록된 영상입니다")
+                    return@setPositiveButton
+                }
+                val typedTitle = titleEdit.text.toString().trim()
+                val fallbackTitle =
+                    if (videoId.isNotBlank()) "여행 동영상 $videoId" else "여행 동영상"
+                val savedId: String
                 if (existing == null) {
                     val folderId = selectedFolderId ?: folders.first().id
-                    videos.add(
-                        TravelVideo(
-                            folderId = folderId,
-                            url = url,
-                            videoId = videoId,
-                            title = title,
-                            memo = memoEdit.text.toString().trim(),
-                            recordedDate = dateEdit.text.toString().trim()
-                        )
+                    val video = TravelVideo(
+                        folderId = folderId,
+                        url = url,
+                        videoId = videoId,
+                        title = typedTitle.ifBlank { fallbackTitle },
+                        memo = memoEdit.text.toString().trim(),
+                        recordedDate = dateEdit.text.toString().trim(),
+                        isPrivate = privateCheck.isChecked
                     )
+                    videos.add(video)
+                    savedId = video.id
                 } else {
                     val index = videos.indexOfFirst { it.id == existing.id }
                     if (index >= 0) {
                         videos[index] = existing.copy(
                             url = url,
                             videoId = videoId,
-                            title = title,
+                            title = typedTitle.ifBlank { fallbackTitle },
                             memo = memoEdit.text.toString().trim(),
-                            recordedDate = dateEdit.text.toString().trim()
+                            recordedDate = dateEdit.text.toString().trim(),
+                            isPrivate = privateCheck.isChecked
                         )
                     }
+                    savedId = existing.id
                 }
                 save()
                 refreshAll()
+                if (typedTitle.isBlank() && videoId.isNotBlank() && !privateCheck.isChecked) {
+                    YouTubeUtils.fetchTitle(videoId) { fetched ->
+                        if (!fetched.isNullOrBlank()) {
+                            val index = videos.indexOfFirst { it.id == savedId }
+                            if (index >= 0 && videos[index].title == fallbackTitle) {
+                                videos[index] = videos[index].copy(title = fetched)
+                                save()
+                                refreshVideos()
+                            }
+                        }
+                    }
+                }
             }
             .setNegativeButton("취소", null)
             .show()
@@ -367,19 +427,30 @@ class MainActivity : AppCompatActivity() {
 
     private fun showVideoMenu(video: TravelVideo) {
         val otherFolders = folders.filter { it.id != video.folderId }
-        val items = mutableListOf("수정", "링크 복사", "공유", "삭제")
-        if (otherFolders.isNotEmpty()) items.add(3, "다른 여행으로 이동")
+        val items = mutableListOf("앱 안에서 보기", "유튜브 앱으로 열기", "수정", "링크 복사", "공유", "삭제")
+        if (otherFolders.isNotEmpty()) items.add(items.size - 1, "다른 여행으로 이동")
         AlertDialog.Builder(this)
             .setTitle(video.title)
             .setItems(items.toTypedArray()) { _, which ->
                 when (items[which]) {
+                    "앱 안에서 보기" -> openVideoInApp(video)
+                    "유튜브 앱으로 열기" -> openVideoExternal(video)
                     "수정" -> showVideoDialog(video, "")
                     "링크 복사" -> copyLink(video)
                     "공유" -> shareText(video.title + "\n" + YouTubeUtils.watchUrl(video.videoId, video.url))
                     "삭제" -> {
-                        videos.removeAll { it.id == video.id }
-                        save()
-                        refreshAll()
+                        val index = videos.indexOfFirst { it.id == video.id }
+                        if (index >= 0) {
+                            val removed = videos.removeAt(index)
+                            save()
+                            refreshAll()
+                            Snackbar.make(recycler, "삭제했습니다", Snackbar.LENGTH_LONG)
+                                .setAction("되돌리기") {
+                                    videos.add(index.coerceAtMost(videos.size), removed)
+                                    save()
+                                    refreshAll()
+                                }.show()
+                        }
                     }
                     "다른 여행으로 이동" -> {
                         AlertDialog.Builder(this)
@@ -401,11 +472,44 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openVideo(video: TravelVideo) {
+        if (video.isPrivate) {
+            AlertDialog.Builder(this)
+                .setTitle("🔒 비공개 영상")
+                .setMessage("내 계정으로 로그인해야 볼 수 있습니다. 어디에서 볼까요?")
+                .setPositiveButton("앱 안에서 보기") { _, _ -> openVideoInApp(video) }
+                .setNeutralButton("유튜브 앱으로 열기") { _, _ -> openVideoExternal(video) }
+                .setNegativeButton("취소", null)
+                .show()
+        } else {
+            openVideoExternal(video)
+        }
+    }
+
+    private fun openVideoInApp(video: TravelVideo) {
+        openYouTubeWeb(YouTubeUtils.watchUrl(video.videoId, video.url), video.title)
+    }
+
+    private fun openYouTubeWeb(url: String, title: String) {
+        startActivity(
+            Intent(this, YouTubeWebActivity::class.java)
+                .putExtra(YouTubeWebActivity.EXTRA_URL, url)
+                .putExtra(YouTubeWebActivity.EXTRA_TITLE, title)
+        )
+    }
+
+    private fun openVideoExternal(video: TravelVideo) {
         val url = YouTubeUtils.watchUrl(video.videoId, video.url)
         try {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        } catch (e: Exception) {
-            toast("열 수 있는 앱이 없습니다")
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                setPackage("com.google.android.youtube")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            } catch (_: Exception) {
+                toast("열 수 있는 앱이 없습니다")
+            }
         }
     }
 
@@ -471,8 +575,11 @@ class MainActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: Holder, position: Int) {
             val video = items[position]
             holder.title.text = video.title
-            holder.meta.text = listOf(video.recordedDate, video.videoId)
-                .filter { it.isNotBlank() }.joinToString(" · ")
+            holder.meta.text = listOf(
+                video.recordedDate,
+                if (video.isPrivate) "🔒 비공개" else "일부공개·공개"
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+            holder.privateBadge.visibility = if (video.isPrivate) View.VISIBLE else View.GONE
             holder.memo.text = video.memo
             holder.memo.visibility = if (video.memo.isBlank()) View.GONE else View.VISIBLE
             YouTubeUtils.loadThumbnail(
@@ -494,6 +601,7 @@ class MainActivity : AppCompatActivity() {
             val memo: TextView = view.findViewById(R.id.memoText)
             val copy: ImageButton = view.findViewById(R.id.btnCopyLink)
             val share: ImageButton = view.findViewById(R.id.btnShareVideo)
+            val privateBadge: TextView = view.findViewById(R.id.privateBadge)
         }
     }
 }
