@@ -66,16 +66,32 @@ data class PlaybackDiagnostics(
     val maxAvailHeight: Int = 0,
     val capturedItags: List<Int> = emptyList(),
     val sabrSeen: Boolean = false,
-    val error: String = ""
+    val error: String = "",
+    /** 1/2: www.youtube.com 시도인지 m.youtube.com 시도인지(0 = 아직 시도 전). */
+    val extractAttempt: Int = 0,
+    /** watch 페이지 호스트 토큰: www / m / other / "" (전체 URL 없음). */
+    val pageUrlHost: String = "",
+    /** ytInitialPlayerResponse 추출 성공 여부. */
+    val extractFound: Boolean = false,
+    /** 숨김 WebView 의 <video> 상태: playing / paused / missing. */
+    val videoPlayState: String = "missing",
+    /** shouldInterceptRequest 로 가로챈 videoplayback 총 요청 수. */
+    val captureCount: Int = 0
 ) {
     fun toShortLog(): String {
         val safeId = CapturedStreamRules.sanitizeVideoId(id)
         val safeStage = CapturedStreamRules.sanitizeToken(stage)
         val safeStatus = CapturedStreamRules.sanitizeToken(status)
         val safeError = CapturedStreamRules.sanitizeToken(error)
+        val safeHost = CapturedStreamRules.normalizeHostToken(pageUrlHost)
+        val safePlay = CapturedStreamRules.normalizePlayState(videoPlayState)
+        val safeAttempt = extractAttempt.coerceIn(0, 2)
+        val safeCaptures = captureCount.coerceAtLeast(0)
         val itags = capturedItags.distinct().take(16).joinToString(",")
         return "id=$safeId stage=$safeStage status=$safeStatus cipherCount=$cipherCount " +
-            "maxAvailHeight=$maxAvailHeight capturedItags=$itags sabrSeen=$sabrSeen error=$safeError"
+            "maxAvailHeight=$maxAvailHeight capturedItags=$itags sabrSeen=$sabrSeen error=$safeError " +
+            "extractAttempt=$safeAttempt pageUrlHost=$safeHost extractFound=$extractFound " +
+            "videoPlayState=$safePlay captureCount=$safeCaptures"
     }
 }
 
@@ -203,6 +219,47 @@ object CapturedStreamRules {
         }
         return out
     }
+
+    /**
+     * watch 페이지 URL 에서 호스트 토큰만 추출합니다(www / m / other / "").
+     * URL 전체·경로·쿼리는 절대 남기지 않습니다.
+     */
+    fun pageHostToken(url: String?): String {
+        if (url.isNullOrBlank()) return ""
+        val host = try {
+            URI(url).host?.lowercase(Locale.ROOT).orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        return when {
+            host == "youtube.com" || host == "www.youtube.com" -> "www"
+            host == "m.youtube.com" -> "m"
+            host.isBlank() -> ""
+            else -> "other"
+        }
+    }
+
+    /** 진단용 pageUrlHost 값은 www / m / other 만 허용하고 나머지는 빈 값으로 버립니다. */
+    fun normalizeHostToken(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        "www" -> "www"
+        "m" -> "m"
+        "other" -> "other"
+        else -> ""
+    }
+
+    /** 숨김 WebView 의 <video> 재생 상태 토큰을 playing / paused / missing 만 허용합니다. */
+    fun normalizePlayState(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        "playing" -> "playing"
+        "paused" -> "paused"
+        else -> "missing"
+    }
+
+    /**
+     * Stage 1 의 ytInitialPlayerResponse 추출이 실패했더라도 videoplayback 요청이 이미 들어왔다면
+     * 타임아웃으로 끝내지 않고 Stage 2(가로채기)로 즉시 승격할지 판단합니다.
+     */
+    fun shouldPromotePreCaptureToStage2(extractFound: Boolean, preCaptureCount: Int): Boolean =
+        !extractFound && preCaptureCount > 0
 
     /** 진단 문자열에 들어가는 값을 영문/숫자와 `_ - . :` 로만 제한합니다(URL·쿠키·서명 차단). */
     fun sanitizeToken(value: String?, maxLen: Int = 32): String {

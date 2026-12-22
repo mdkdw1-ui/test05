@@ -50,6 +50,7 @@ import androidx.media3.ui.PlayerView
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 앱 안에서 내 유튜브 영상(비공개 포함)을 Media3 ExoPlayer 로 깨끗하게 재생합니다.
@@ -110,6 +111,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private val preCaptured = ArrayList<Pair<String, Map<String, String>>>()
     private val capturedHeaders = LinkedHashMap<String, String>()
     private var diagnostics = PlaybackDiagnostics()
+    private val captureCounter = AtomicInteger(0)
     private var lastSourceText = ""
     private var playerErrorRetried = false
 
@@ -464,7 +466,12 @@ class VideoPlayerActivity : AppCompatActivity() {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.userAgentString = PLAYER_UA
-            visibility = View.INVISIBLE
+            // 사용자는 불투명한 loadingOverlay 뒤의 검은 화면만 봅니다. 실제 뷰포트는 전체 화면
+            // 크기(match_parent)이고 alpha 0.01f 로 살아 있어 YouTube 플레이어가 720p/1080p
+            // HD 요청을 바로 보냅니다(2×2 숨김 WebView 의 자동재생 스로틀링 방지).
+            setLayerType(View.LAYER_TYPE_NONE, null)
+            alpha = 0.01f
+            visibility = View.GONE
             setBackgroundColor(Color.BLACK)
         }
         CookieManager.getInstance().apply {
@@ -499,6 +506,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                     view.evaluateJavascript(MUTE_JS, null)
                 } catch (_: Exception) {
                 }
+                updatePageHost(url)
             }
 
             override fun onPageFinished(view: WebView, url: String) {
@@ -506,6 +514,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                     view.evaluateJavascript(MUTE_JS, null)
                 } catch (_: Exception) {
                 }
+                updatePageHost(url)
                 if (destroyed || !awaitingExtraction) return
                 val token = extractToken
                 handler.postDelayed({
@@ -527,9 +536,62 @@ class VideoPlayerActivity : AppCompatActivity() {
                 return true
             }
         }
-        val lp = FrameLayout.LayoutParams(2, 2)
-        playerRoot.addView(wv, lp)
+        val lp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        // playerRoot 의 맨 아래(index 0)에 넣어 playerView·controlsRoot·loadingOverlay 뒤쪽
+        // z-order 에 둡니다. loadingOverlay 가 앞을 덮어 사용자는 검은 로딩 화면만 봅니다.
+        playerRoot.addView(wv, 0, lp)
         extractWebView = wv
+    }
+
+    /** watch 페이지 호스트 토큰(www / m / other)만 진단에 기록합니다(URL·쿼리 없음). */
+    private fun updatePageHost(url: String) {
+        val token = CapturedStreamRules.pageHostToken(url)
+        if (token.isNotEmpty()) {
+            diagnostics = diagnostics.copy(pageUrlHost = token)
+        }
+    }
+
+    /** 숨김 WebView 를 전체 화면 크기·alpha 0.01f 로 살려 YouTube 플레이어가 HD 요청을 보내게 합니다. */
+    private fun showExtractorWebView() {
+        val wv = extractWebView ?: return
+        try {
+            wv.setLayerType(View.LAYER_TYPE_NONE, null)
+            wv.alpha = 0.01f
+            wv.visibility = View.VISIBLE
+            wv.onResume()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 추출이 끝나면 about:blank + onPause() + GONE 으로 내려 백그라운드 부하를 없앱니다. */
+    private fun hideExtractorWebView() {
+        val wv = extractWebView ?: return
+        try {
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            wv.onPause()
+            wv.visibility = View.GONE
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 숨김 WebView 의 <video> 재생 상태를 진단 필드(videoPlayState)에 반영합니다. */
+    private fun refreshVideoPlayState() {
+        if (destroyed) return
+        val wv = extractWebView ?: return
+        try {
+            wv.evaluateJavascript(PLAYSTATE_JS) { raw ->
+                if (destroyed) return@evaluateJavascript
+                // 추출이 끝나 about:blank 로 내린 뒤 늦게 도착한 콜백은 버립니다.
+                if (!awaitingExtraction && !stage2Active) return@evaluateJavascript
+                val state = CapturedStreamRules.normalizePlayState(unwrapJsString(raw))
+                diagnostics = diagnostics.copy(videoPlayState = state)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun loadCurrentVideo() {
@@ -546,6 +608,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         playerErrorRetried = false
         lastSourceText = ""
         resetStage2State()
+        captureCounter.set(0)
         diagnostics = PlaybackDiagnostics(id = currentVideoId)
         pendingStartMs = resumePositionFor(currentVideoId)
         if (pendingStartMs > 0L) {
@@ -582,12 +645,19 @@ class VideoPlayerActivity : AppCompatActivity() {
             capturedHeaders.clear()
             stage2Armed = true
         }
+        diagnostics = diagnostics.copy(
+            extractAttempt = attempt + 1,
+            pageUrlHost = if (attempt == 0) "www" else "m",
+            extractFound = false,
+            videoPlayState = "missing"
+        )
         val url = if (attempt == 0) {
             "https://www.youtube.com/watch?v=$currentVideoId"
         } else {
             "https://m.youtube.com/watch?v=$currentVideoId"
         }
         try {
+            showExtractorWebView()
             wv.stopLoading()
             wv.loadUrl(url)
         } catch (_: Exception) {
@@ -610,10 +680,7 @@ class VideoPlayerActivity : AppCompatActivity() {
             preCaptured.clear()
         }
         stage2Token++
-        try {
-            extractWebView?.stopLoading()
-        } catch (_: Exception) {
-        }
+        hideExtractorWebView()
     }
 
     private fun resetStage2State() {
@@ -633,6 +700,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         if (destroyed || token != extractToken || !awaitingExtraction) return
         try {
             wv.evaluateJavascript(MUTE_JS, null)
+            refreshVideoPlayState()
             wv.evaluateJavascript(EXTRACT_JS) { raw ->
                 if (destroyed || token != extractToken || !awaitingExtraction) return@evaluateJavascript
                 val json = unwrapJsString(raw)
@@ -659,15 +727,38 @@ class VideoPlayerActivity : AppCompatActivity() {
             onExtractionAttemptFailed()
             return
         }
+        // ytInitialPlayerResponse 를 아직 못 읽었어도 videoplayback 요청이 이미 들어왔다면
+        // 타임아웃을 기다리지 않고 즉시 Stage 2(가로채기)로 승격합니다.
+        if (maybePromotePreCaptureToStage2()) return
         extractPollCount++
         handler.postDelayed({
             if (!destroyed && token == extractToken && awaitingExtraction) pollExtraction(token)
         }, POLL_INTERVAL_MS)
     }
 
+    /** Stage 1 JSON 추출이 실패한 상황에서 가로챈 videoplayback 요청이 있으면 Stage 2 로 승격합니다. */
+    private fun maybePromotePreCaptureToStage2(): Boolean {
+        val preCount = synchronized(captureLock) { preCaptured.size }
+        if (!CapturedStreamRules.shouldPromotePreCaptureToStage2(diagnostics.extractFound, preCount)) {
+            return false
+        }
+        awaitingExtraction = false
+        promotePreCaptureToStage2()
+        return true
+    }
+
+    /** streamingData 메타 없이(pre-capture 요청만으로) Stage 2 를 시작합니다. */
+    private fun promotePreCaptureToStage2() {
+        if (destroyed) return
+        val emptyInventory = StreamInventory(0, 0, 0, 0, 0, emptyMap())
+        startStage2(json = "", stage1 = null, inv = emptyInventory)
+    }
+
     private fun onExtractionAttemptFailed() {
         if (destroyed) return
         awaitingExtraction = false
+        // 타임아웃으로 끝내기 전에 가로챈 videoplayback 요청이 있으면 즉시 Stage 2 로 승격합니다.
+        if (maybePromotePreCaptureToStage2()) return
         if (PlayerFallbackPolicy.hasMoreExtractionAttempts(extractionAttempt)) {
             startExtraction(extractionAttempt + 1)
         } else {
@@ -684,7 +775,8 @@ class VideoPlayerActivity : AppCompatActivity() {
             stage = "1",
             status = CapturedStreamRules.sanitizeToken(parsed.status).ifBlank { StreamSelector.REASON_NO_STREAMING_DATA },
             cipherCount = inv.cipherCount,
-            maxAvailHeight = inv.maxAvailableHeight
+            maxAvailHeight = inv.maxAvailableHeight,
+            extractFound = true
         )
         val selection = StreamSelector.select(json, preferHeight)
         // Stage 1 이 고화질(>=720p) 평문 URL 을 찾으면 바로 재생, 아니면 Stage 2 가로채기로 넘어갑니다.
@@ -720,6 +812,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     /** WebView 네트워크 스레드에서 호출됩니다. videoplayback 요청 URL·헤더를 기록만 합니다. */
     private fun onMediaRequest(url: String, requestHeaders: Map<String, String>?) {
         if (destroyed) return
+        captureCounter.incrementAndGet()
         val filtered = CapturedStreamRules.filterPlaybackHeaders(requestHeaders)
         synchronized(captureLock) {
             if (stage2Active) {
@@ -775,6 +868,14 @@ class VideoPlayerActivity : AppCompatActivity() {
         diagnostics = diagnostics.copy(stage = "2", status = CapturedStreamRules.STATUS_CAPTURING)
         loadingText.text = "고화질 스트림 가로채는 중…"
         btnQuality.text = "HD…"
+        // Stage 2 진입 즉시 play()/setPlaybackQualityRange 트리거(www·m 공통, 무음 유지).
+        showExtractorWebView()
+        try {
+            extractWebView?.evaluateJavascript(MUTE_JS, null)
+            extractWebView?.evaluateJavascript(STAGE2_JS, null)
+        } catch (_: Exception) {
+        }
+        refreshVideoPlayState()
         scheduleStage2Tick(token, 60L)
     }
 
@@ -785,6 +886,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                 extractWebView?.evaluateJavascript(STAGE2_JS, null)
             } catch (_: Exception) {
             }
+            refreshVideoPlayState()
             val now = SystemClock.elapsedRealtime()
             val tick: CaptureTick? = synchronized(captureLock) { stage2Buffer?.tick(now) }
             if (tick == null) return@postDelayed
@@ -820,7 +922,8 @@ class VideoPlayerActivity : AppCompatActivity() {
             stage = "2",
             status = finalStatus,
             capturedItags = snap.itags,
-            sabrSeen = snap.sabrSeen
+            sabrSeen = snap.sabrSeen,
+            captureCount = captureCounter.get()
         )
         if (chosen == null) {
             stopExtractorPage()
@@ -835,6 +938,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     }
 
     private fun showDiagnosticsDialog() {
+        diagnostics = diagnostics.copy(captureCount = captureCounter.get())
         val log = diagnostics.toShortLog().ifBlank { "진단 정보가 없습니다" }
         AlertDialog.Builder(this)
             .setTitle("재생 진단")
@@ -937,11 +1041,7 @@ class VideoPlayerActivity : AppCompatActivity() {
             preCaptured.clear()
         }
         stage2Token++
-        try {
-            extractWebView?.stopLoading()
-            extractWebView?.loadUrl("about:blank")
-        } catch (_: Exception) {
-        }
+        hideExtractorWebView()
     }
 
     private fun unwrapJsString(raw: String?): String? {
@@ -1161,6 +1261,7 @@ class VideoPlayerActivity : AppCompatActivity() {
 
     private fun triggerFallback(trigger: FallbackTrigger) {
         if (destroyed || fallbackInProgress) return
+        diagnostics = diagnostics.copy(captureCount = captureCounter.get())
         if (diagnostics.status.isBlank() || diagnostics.status == CapturedStreamRules.STATUS_OK ||
             diagnostics.status == CapturedStreamRules.STATUS_CAPTURING
         ) {
@@ -1184,7 +1285,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         hideControls()
         noticeText.text = policy.messageFor(trigger)
         noticeOverlay.visibility = View.VISIBLE
-        toast("웹 전환 · ${diagnostics.status.ifBlank { trigger.name }} · '웹으로 보기' 길게 눌러 진단 복사")
+        toast("웹 전환 · ${diagnostics.status.ifBlank { trigger.name }} · 웹 화면 '진단' 버튼으로 로그 복사")
         handler.postDelayed({
             if (!destroyed) openWebInternal()
         }, FALLBACK_DELAY_MS)
@@ -1197,11 +1298,14 @@ class VideoPlayerActivity : AppCompatActivity() {
         val url = YouTubeParser.canonicalWatchUrl(currentVideoId).ifBlank {
             YouTubeWebActivity.HOME_URL
         }
+        diagnostics = diagnostics.copy(captureCount = captureCounter.get())
+        val diagLog = diagnostics.toShortLog()
         val intent = Intent(this, YouTubeWebActivity::class.java)
             .putExtra(YouTubeWebActivity.EXTRA_URL, url)
             .putExtra(YouTubeWebActivity.EXTRA_TITLE, currentTitle)
             .putExtra(YouTubeWebActivity.EXTRA_VIDEO_ID, currentVideoId)
             .putExtra(YouTubeWebActivity.EXTRA_PLAYLIST_INDEX, playlistIndex)
+            .putExtra(YouTubeWebActivity.EXTRA_DIAGNOSTICS_LOG, diagLog)
             .putExtra(EXTRA_FROM_PLAYER, true)
         if (playlistIds.isNotEmpty()) {
             intent.putStringArrayListExtra(YouTubeWebActivity.EXTRA_PLAYLIST_IDS, ArrayList(playlistIds))
@@ -1239,9 +1343,20 @@ class VideoPlayerActivity : AppCompatActivity() {
         outState.putInt(STATE_INDEX, playlistIndex)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!destroyed && (awaitingExtraction || stage2Active)) {
+            showExtractorWebView()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         saveProgressNow()
+        try {
+            extractWebView?.onPause()
+        } catch (_: Exception) {
+        }
     }
 
     override fun onStop() {
@@ -1298,7 +1413,7 @@ class VideoPlayerActivity : AppCompatActivity() {
 
         // Stage 2(HD 가로채기) 타이밍/한도
         private const val STAGE2_TICK_MS = 450L
-        private const val STAGE2_HARD_TIMEOUT_MS = 9_500L
+        private const val STAGE2_HARD_TIMEOUT_MS = 12_000L
         private const val STAGE2_UPGRADE_WAIT_MS = 5_000L
         private const val STAGE2_SETTLE_MS = 500L
         private const val PRE_CAPTURE_LIMIT = 24
@@ -1456,7 +1571,26 @@ class VideoPlayerActivity : AppCompatActivity() {
                 if (btn) {
                   try { if (btn.offsetParent !== null) btn.click(); } catch (e5) {}
                 }
+                try {
+                  var pv = document.querySelector('video');
+                  if (pv && (pv.paused || pv.ended)) {
+                    var pb = document.querySelector('.ytp-play-button');
+                    if (pb) pb.click();
+                  }
+                } catch (e6) {}
               } catch (e) {}
+            })()
+        """.trimIndent()
+
+        /** 숨김 WebView 의 <video> 재생 상태만 토큰으로 돌려줍니다(playing / paused / missing). */
+        private val PLAYSTATE_JS = """
+            (function(){
+              try {
+                var v = document.querySelector('video');
+                if (!v) return 'missing';
+                if (v.paused || v.ended) return 'paused';
+                return 'playing';
+              } catch (e) { return 'missing'; }
             })()
         """.trimIndent()
     }

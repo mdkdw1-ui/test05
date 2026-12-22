@@ -1,6 +1,9 @@
 package com.dsa.test05
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
@@ -77,6 +80,8 @@ class YouTubeWebActivity : AppCompatActivity() {
     private var destroyed: Boolean = false
     private var loginDialogShowing: Boolean = false
     private var errorVisible: Boolean = false
+    /** 플레이어 폴백에서 전달받은 1줄 진단 로그(없으면 빈 값 → 진단 버튼 숨김). */
+    private var diagnosticsLog: String = ""
 
     // 전체화면 비디오(WebChromeClient.onShowCustomView) 상태
     private var fullscreenView: View? = null
@@ -125,6 +130,15 @@ class YouTubeWebActivity : AppCompatActivity() {
         playlistTitleText = findViewById(R.id.playlistTitleText)
         btnPlaylistPrev = findViewById(R.id.btnPlaylistPrev)
         btnPlaylistNext = findViewById(R.id.btnPlaylistNext)
+
+        diagnosticsLog = intent.getStringExtra(EXTRA_DIAGNOSTICS_LOG).orEmpty().trim()
+        val btnWebDiagnostics = findViewById<View>(R.id.btnWebDiagnostics)
+        if (diagnosticsLog.isNotBlank()) {
+            btnWebDiagnostics.visibility = View.VISIBLE
+            btnWebDiagnostics.setOnClickListener { showDiagnosticsDialog() }
+        } else {
+            btnWebDiagnostics.visibility = View.GONE
+        }
 
         val rawUrl = intent.getStringExtra(EXTRA_URL).orEmpty().trim()
         startUrl = if (rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true)) {
@@ -379,6 +393,25 @@ class YouTubeWebActivity : AppCompatActivity() {
             }
             if (restored == null) webView.loadUrl(startUrl)
         }
+    }
+
+    /** 플레이어 단계에서 넘어온 진단 로그를 1탭으로 확인·복사합니다(쿠키·토큰·URL 없음). */
+    private fun showDiagnosticsDialog() {
+        val log = diagnosticsLog.ifBlank { "진단 정보가 없습니다" }
+        AlertDialog.Builder(this)
+            .setTitle("재생 진단")
+            .setMessage(log)
+            .setPositiveButton("복사") { _, _ ->
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("test05 진단", log))
+                    toast("진단 로그를 복사했습니다")
+                } catch (_: Exception) {
+                    toast("복사하지 못했습니다")
+                }
+            }
+            .setNegativeButton("닫기", null)
+            .show()
     }
 
     private fun applySystemBarAppearance() {
@@ -1166,6 +1199,8 @@ class YouTubeWebActivity : AppCompatActivity() {
         const val EXTRA_PLAYLIST_IDS = "extra_playlist_ids"
         const val EXTRA_PLAYLIST_TITLES = "extra_playlist_titles"
         const val EXTRA_PLAYLIST_INDEX = "extra_playlist_index"
+        /** VideoPlayerActivity 가 웹 폴백으로 전환할 때 넘기는 1줄 진단 로그(extra). */
+        const val EXTRA_DIAGNOSTICS_LOG = "extra_diagnostics_log"
         const val STUDIO_URL = "https://studio.youtube.com/"
         const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"

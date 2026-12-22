@@ -461,14 +461,24 @@ class CapturedStreamRulesTest {
             maxAvailHeight = 1080,
             capturedItags = listOf(137, 140, 137),
             sabrSeen = true,
-            error = "ERROR_CODE_IO_BAD_HTTP_STATUS"
+            error = "ERROR_CODE_IO_BAD_HTTP_STATUS",
+            extractAttempt = 2,
+            pageUrlHost = "m",
+            extractFound = true,
+            videoPlayState = "playing",
+            captureCount = 5
         ).toShortLog()
 
         val expectedPrefix = "id=dQw4w9WgXcQ stage=2 status=SABR_ONLY cipherCount=14 " +
-            "maxAvailHeight=1080 capturedItags=137,140 sabrSeen=true error=ERROR_CODE_IO_BAD_HTTP_STATUS"
+            "maxAvailHeight=1080 capturedItags=137,140 sabrSeen=true error=ERROR_CODE_IO_BAD_HTTP_STATUS " +
+            "extractAttempt=2 pageUrlHost=m extractFound=true videoPlayState=playing captureCount=5"
         assertEquals(expectedPrefix, log)
 
-        val keys = listOf("id=", "stage=", "status=", "cipherCount=", "maxAvailHeight=", "capturedItags=", "sabrSeen=", "error=")
+        val keys = listOf(
+            "id=", "stage=", "status=", "cipherCount=", "maxAvailHeight=", "capturedItags=",
+            "sabrSeen=", "error=", "extractAttempt=", "pageUrlHost=", "extractFound=",
+            "videoPlayState=", "captureCount="
+        )
         keys.forEach { assertTrue("missing $it", log.contains(it)) }
 
         listOf("https://", "http://", "sig=", "Cookie", "SAPISID", "pot=", "sparams", "SIGVALUE").forEach {
@@ -482,12 +492,69 @@ class CapturedStreamRulesTest {
             id = "abc/../https://evil?id=x",
             stage = "2 / https://x.y",
             status = "sig=SECRET&Cookie=1",
-            error = "Bearer SECRET_TOKEN"
+            error = "Bearer SECRET_TOKEN",
+            pageUrlHost = "https://evil.com/watch?v=x&sig=SECRET",
+            videoPlayState = "Cookie=1;playing",
+            extractAttempt = 99,
+            captureCount = -5
         ).toShortLog()
         assertFalse(log.contains("://"))
         assertFalse(log.contains("sig="))
         assertFalse(log.contains("Cookie="))
         assertFalse(log.contains("Bearer "))
+        // 새 진단 필드는 허용된 토큰만 남기고 나머지는 빈 값/기본값으로 버립니다.
+        assertTrue(log.contains("extractAttempt=2"))
+        assertTrue(log.contains("pageUrlHost= "))
+        assertTrue(log.contains("videoPlayState=missing"))
+        assertTrue(log.contains("captureCount=0"))
+    }
+
+    @Test
+    fun diagnosticsDefaultsAreSafe() {
+        val log = PlaybackDiagnostics().toShortLog()
+        assertTrue(log.contains("extractAttempt=0"))
+        assertTrue(log.contains("pageUrlHost= "))
+        assertTrue(log.contains("extractFound=false"))
+        assertTrue(log.contains("videoPlayState=missing"))
+        assertTrue(log.contains("captureCount=0"))
+    }
+
+    @Test
+    fun pageHostTokenKeepsOnlyHostTokenWithoutUrl() {
+        assertEquals("www", CapturedStreamRules.pageHostToken("https://www.youtube.com/watch?v=abc123&sig=SECRET"))
+        assertEquals("www", CapturedStreamRules.pageHostToken("https://youtube.com/watch?v=abc123"))
+        assertEquals("m", CapturedStreamRules.pageHostToken("https://m.youtube.com/watch?v=abc123&t=30s"))
+        assertEquals("other", CapturedStreamRules.pageHostToken("https://accounts.google.com/ServiceLogin?x=1"))
+        assertEquals("", CapturedStreamRules.pageHostToken(""))
+        assertEquals("", CapturedStreamRules.pageHostToken("not a url"))
+        // 정규화는 화이트리스트만 허용합니다.
+        assertEquals("www", CapturedStreamRules.normalizeHostToken(" WWW "))
+        assertEquals("m", CapturedStreamRules.normalizeHostToken("m"))
+        assertEquals("other", CapturedStreamRules.normalizeHostToken("other"))
+        assertEquals("", CapturedStreamRules.normalizeHostToken("www.youtube.com/watch?v=x"))
+        assertEquals("", CapturedStreamRules.normalizeHostToken(null))
+    }
+
+    @Test
+    fun normalizePlayStateWhitelistsOnlyThreeTokens() {
+        assertEquals("playing", CapturedStreamRules.normalizePlayState("playing"))
+        assertEquals("paused", CapturedStreamRules.normalizePlayState(" PAUSED "))
+        assertEquals("missing", CapturedStreamRules.normalizePlayState("missing"))
+        assertEquals("missing", CapturedStreamRules.normalizePlayState("playing;Cookie=1"))
+        assertEquals("missing", CapturedStreamRules.normalizePlayState(""))
+        assertEquals("missing", CapturedStreamRules.normalizePlayState(null))
+    }
+
+    @Test
+    fun preCaptureRequestsPromoteToStage2WhenExtractNotFound() {
+        // 추출 실패 + 가로챈 요청 있음 → Stage 2 로 즉시 승격.
+        assertTrue(CapturedStreamRules.shouldPromotePreCaptureToStage2(extractFound = false, preCaptureCount = 1))
+        assertTrue(CapturedStreamRules.shouldPromotePreCaptureToStage2(extractFound = false, preCaptureCount = 24))
+        // 추출 성공 시에는 승격하지 않습니다(정상 Stage 1 흐름 유지).
+        assertFalse(CapturedStreamRules.shouldPromotePreCaptureToStage2(extractFound = true, preCaptureCount = 3))
+        // 가로챈 요청이 없으면 승격하지 않습니다(재시도/폴백).
+        assertFalse(CapturedStreamRules.shouldPromotePreCaptureToStage2(extractFound = false, preCaptureCount = 0))
+        assertFalse(CapturedStreamRules.shouldPromotePreCaptureToStage2(extractFound = false, preCaptureCount = -1))
     }
 
     // ---------------------------------------------------------------- Stage 1 -> Stage 2 판단
