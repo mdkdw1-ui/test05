@@ -19,6 +19,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -41,6 +42,8 @@ class YouTubeWebActivity : AppCompatActivity() {
     private var collectStarted: Boolean = false
     private var collectAttempts: Int = 0
     private var collectFallback: Boolean = false
+    private var askedCollect: Boolean = false
+    private var scrapeScheduled: Boolean = false
     // 스크롤하며 모은 영상을 videoId 기준으로 누적합니다 (첫 화면만 가져오던 문제 수정).
     private val collectedById = LinkedHashMap<String, JSONObject>()
     private var collectRounds: Int = 0
@@ -86,6 +89,10 @@ class YouTubeWebActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
             // 기본 WebView UA의 "; wv" 표시는 구글 로그인을 막는 원인이 됩니다.
             userAgentString = userAgentString.replace("; wv", "")
+            if (collectMode) {
+                // 유튜브 스튜디오는 모바일 UA에서 목록을 제대로 안 보여줍니다.
+                userAgentString = DESKTOP_UA
+            }
         }
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -125,6 +132,7 @@ class YouTubeWebActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnWebMyVideos).setOnClickListener {
             if (collectMode) {
                 collectStarted = false
+                askedCollect = true
                 collectAttempts = 0
                 collectFallback = false
                 collectedById.clear()
@@ -162,13 +170,39 @@ class YouTubeWebActivity : AppCompatActivity() {
      * 내 동영상 목록(비공개·일부공개 포함)으로 이동해 목록을 읽어
      * 메인 화면의 선택창으로 돌려줍니다.
      */
+    private fun isLoggedIn(): Boolean {
+        val cookies = CookieManager.getInstance().getCookie("https://www.youtube.com") ?: return false
+        return cookies.contains("SAPISID") || cookies.contains("LOGIN_INFO") ||
+            cookies.contains("__Secure-3PSID")
+    }
+
     private fun onCollectPageFinished(url: String) {
         if (!collectStarted) {
-            // 아직 구글 로그인 화면이면 기다립니다. 유튜브에 닿으면 로그인 완료로 봅니다.
             if (url.contains("accounts.google.com")) return
-            if (url.contains("youtube.com")) startCollect()
+            if (!url.contains("youtube.com")) return
+            if (!isLoggedIn()) {
+                // 로그인 안 된 상태로 목록 수집을 시작하면 빈 목록만 읽습니다.
+                if (!url.contains("accounts.google.com")) {
+                    titleText.text = "유튜브 로그인"
+                    webView.loadUrl(LOGIN_URL)
+                }
+                return
+            }
+            if (askedCollect) return
+            askedCollect = true
+            AlertDialog.Builder(this)
+                .setTitle("내 동영상 가져오기")
+                .setMessage("로그인된 유튜브 계정의 내 동영상 목록(비공개·일부공개 포함)을 가져올까요?")
+                .setPositiveButton("가져오기") { _, _ -> startCollect() }
+                .setNegativeButton("아니요") { _, _ ->
+                    titleText.text = "내 동영상"
+                    Toast.makeText(this, "상단 '내 동영상' 버튼으로 언제든 가져올 수 있습니다", Toast.LENGTH_LONG).show()
+                }
+                .setCancelable(false)
+                .show()
             return
         }
+        if (url.contains("accounts.google.com")) return
         when {
             url.contains("studio.youtube.com/channel/") && !url.contains("/videos") -> {
                 val channelId = Regex("/channel/(UC[A-Za-z0-9_-]+)").find(url)?.groupValues?.get(1)
@@ -177,12 +211,21 @@ class YouTubeWebActivity : AppCompatActivity() {
                 }
             }
             url.contains("studio.youtube.com") && url.contains("/videos") -> {
-                handler.postDelayed({ scrapeStudio() }, 2500)
+                scheduleScrape(studio = true, delayMs = 3500)
             }
             collectFallback && url.contains("youtube.com/feed/you") -> {
-                handler.postDelayed({ scrapeFeedYou() }, 2000)
+                scheduleScrape(studio = false, delayMs = 3000)
             }
         }
+    }
+
+    private fun scheduleScrape(studio: Boolean, delayMs: Long) {
+        if (scrapeScheduled) return
+        scrapeScheduled = true
+        handler.postDelayed({
+            scrapeScheduled = false
+            if (studio) scrapeStudio() else scrapeFeedYou()
+        }, delayMs)
     }
 
     private fun startCollect() {
@@ -221,6 +264,14 @@ class YouTubeWebActivity : AppCompatActivity() {
                 seen[m[1]]=1;
                 out.push({videoId:m[1],title:title,visibility:visibility,isPrivate:visibility==='비공개'});
               });
+              if(out.length===0){
+                var html=document.documentElement.innerHTML;
+                var re=/"videoId":"([A-Za-z0-9_-]{11})"/g; var mm;
+                while((mm=re.exec(html))!==null){
+                  if(seen[mm[1]]) continue; seen[mm[1]]=1;
+                  out.push({videoId:mm[1],title:'',visibility:'',isPrivate:false});
+                }
+              }
               return JSON.stringify(out);
             })()
         """.trimIndent()
@@ -287,16 +338,16 @@ class YouTubeWebActivity : AppCompatActivity() {
                 return
             }
             webView.evaluateJavascript(
-                "window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight))",
+                "(function(){window.scrollTo(0,999999);document.querySelectorAll('*').forEach(function(e){if(e.scrollHeight>e.clientHeight+50)e.scrollTop=e.scrollHeight;});})()",
                 null
             )
             handler.postDelayed({ if (studio) scrapeStudio() else scrapeFeedYou() }, 1600)
             return
         }
         collectAttempts++
-        if (studio && collectAttempts < 4) {
-            webView.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight)", null)
-            handler.postDelayed({ scrapeStudio() }, 2000)
+        if (studio && collectAttempts < 6) {
+            webView.evaluateJavascript("(function(){window.scrollTo(0,999999);document.querySelectorAll('*').forEach(function(e){if(e.scrollHeight>e.clientHeight+50)e.scrollTop=e.scrollHeight;});})()", null)
+            handler.postDelayed({ scrapeStudio() }, 2500)
         } else if (studio && !collectFallback) {
             // 스튜디오에서 못 읽으면 내 동영상 피드에서라도 목록을 가져옵니다.
             collectFallback = true
@@ -305,11 +356,12 @@ class YouTubeWebActivity : AppCompatActivity() {
             noNewRounds = 0
             webView.loadUrl(MY_VIDEOS_URL)
         } else if (!studio && collectAttempts < 3) {
-            webView.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight)", null)
-            handler.postDelayed({ scrapeFeedYou() }, 2000)
+            webView.evaluateJavascript("(function(){window.scrollTo(0,999999);document.querySelectorAll('*').forEach(function(e){if(e.scrollHeight>e.clientHeight+50)e.scrollTop=e.scrollHeight;});})()", null)
+            scheduleScrape(studio = false, delayMs = 3000)
         } else {
             collectStarted = false
             collectFallback = false
+            askedCollect = false
             titleText.text = "내 동영상"
             Toast.makeText(
                 this,
@@ -363,6 +415,8 @@ class YouTubeWebActivity : AppCompatActivity() {
         const val EXTRA_COLLECT = "extra_collect"
         const val EXTRA_COLLECTED_JSON = "extra_collected_json"
         const val STUDIO_URL = "https://studio.youtube.com/"
+        const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         const val HOME_URL = "https://m.youtube.com/"
         const val MY_VIDEOS_URL = "https://m.youtube.com/feed/you"
         const val LOGIN_URL =
