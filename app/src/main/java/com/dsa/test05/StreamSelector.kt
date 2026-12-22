@@ -53,6 +53,7 @@ sealed class StreamSelection {
     abstract val qualities: List<QualityOption>
     abstract val autoHeight: Int
     abstract val autoLabel: String
+    abstract val source: StreamSource
 
     /** 분리된 비디오 + 오디오 스트림을 MergingMediaSource 로 합쳐 재생. */
     data class Merged(
@@ -64,7 +65,8 @@ sealed class StreamSelection {
         val audioCodec: String,
         override val qualities: List<QualityOption>,
         override val autoHeight: Int,
-        override val autoLabel: String
+        override val autoLabel: String,
+        override val source: StreamSource = StreamSource.DIRECT
     ) : StreamSelection() {
         val kind: StreamKind get() = StreamKind.MERGED
     }
@@ -77,7 +79,8 @@ sealed class StreamSelection {
         val codec: String,
         override val qualities: List<QualityOption>,
         override val autoHeight: Int,
-        override val autoLabel: String
+        override val autoLabel: String,
+        override val source: StreamSource = StreamSource.DIRECT
     ) : StreamSelection() {
         val kind: StreamKind get() = StreamKind.PROGRESSIVE
     }
@@ -92,8 +95,19 @@ sealed class StreamSelection {
         override val qualities: List<QualityOption> get() = emptyList()
         override val autoHeight: Int get() = 0
         override val autoLabel: String get() = ""
+        override val source: StreamSource get() = StreamSource.DIRECT
     }
 }
+
+/** Stage 2(가로채기) 판단에 쓰는 streamingData 요약. */
+data class StreamInventory(
+    val cipherCount: Int,
+    val plainCount: Int,
+    val maxAvailableHeight: Int,
+    val maxCipherVideoHeight: Int,
+    val maxPlainHeight: Int,
+    val metaByItag: Map<Int, StreamMeta>
+)
 
 /**
  * 유튜브 `ytInitialPlayerResponse.streamingData` 에서 앱 재생에 쓸 스트림을 고르는 순수 로직.
@@ -219,6 +233,65 @@ object StreamSelector {
             return StreamSelection.WebFallback(REASON_NO_STREAMING_DATA)
         }
         return StreamSelection.WebFallback(REASON_NO_PLAIN_URL)
+    }
+
+    /**
+     * streamingData 전체를 요약합니다(cipher 개수, 최고 가용 해상도, 최고 cipher 해상도, itag 메타 맵).
+     * Stage 2 진입 판단과 가로챈 후보의 메타 교차 매칭에 쓰입니다.
+     */
+    fun inventory(playerResponseJson: String?): StreamInventory {
+        val parsed = parse(playerResponseJson)
+        val sd = parsed.streamingData
+        if (!parsed.found || sd == null) {
+            return StreamInventory(0, 0, 0, 0, 0, emptyMap())
+        }
+        val all = sd.formats + sd.adaptiveFormats
+        var cipherCount = 0
+        var plainCount = 0
+        var maxAvailable = 0
+        var maxCipher = 0
+        var maxPlain = 0
+        val meta = LinkedHashMap<Int, StreamMeta>()
+        for (f in all) {
+            if (f.hasCipher) cipherCount++
+            if (f.hasPlainUrl) plainCount++
+            if (f.itag > 0 && !meta.containsKey(f.itag)) {
+                meta[f.itag] = StreamMeta(
+                    itag = f.itag,
+                    height = f.height,
+                    bitrate = f.bitrate,
+                    qualityLabel = f.qualityLabel,
+                    mimeType = f.mimeType,
+                    audioSampleRate = f.audioSampleRate
+                )
+            }
+            if (f.isVideo && f.height > 0 && videoCodecRank(f) < UNSUPPORTED) {
+                if (f.height > maxAvailable) maxAvailable = f.height
+                if (f.hasCipher && f.height > maxCipher) maxCipher = f.height
+                if (f.hasPlainUrl && f.height > maxPlain) maxPlain = f.height
+            }
+        }
+        return StreamInventory(cipherCount, plainCount, maxAvailable, maxCipher, maxPlain, meta)
+    }
+
+    /**
+     * Stage 1 결과만으로는 고화질 재생이 어려워 Stage 2 가로채기로 넘어가야 하는지 판단합니다.
+     * - 평문 URL 이 없고(REASON_NO_PLAIN_URL) streamingData 에 cipher 비디오가 있음
+     * - 또는 평문 URL 이 저화질(<= 480p)뿐이고 더 높은 해상도의 cipher 비디오가 있음
+     */
+    fun shouldTryStage2(playerResponseJson: String?, selection: StreamSelection): Boolean {
+        val parsed = parse(playerResponseJson)
+        if (!parsed.found || parsed.status != "OK") return false
+        val inv = inventory(playerResponseJson)
+        if (inv.cipherCount <= 0) return false
+        return when (selection) {
+            is StreamSelection.WebFallback ->
+                selection.reason == REASON_NO_PLAIN_URL && inv.maxCipherVideoHeight > 0
+            is StreamSelection.Merged ->
+                selection.height <= 480 && inv.maxCipherVideoHeight > selection.height
+            is StreamSelection.Progressive ->
+                selection.height <= 480 && inv.maxCipherVideoHeight > selection.height
+        }
     }
 
     private fun parseFormats(arr: JSONArray?): List<StreamFormat> {

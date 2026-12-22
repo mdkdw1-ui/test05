@@ -20,8 +20,8 @@ defaultConfig {
 applicationId = "com.dsa.test05"
 minSdk = 26
 targetSdk = 35
-versionCode = 112
-versionName = "1.12"
+versionCode = 113
+versionName = "1.13"
 }
 
 signingConfigs {

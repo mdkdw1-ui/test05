@@ -1,6 +1,9 @@
 package com.dsa.test05
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
@@ -8,6 +11,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
@@ -17,6 +21,7 @@ import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -26,6 +31,7 @@ import android.widget.PopupMenu
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -93,6 +99,19 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var parsedJson: String? = null
     private var currentSelection: StreamSelection? = null
     private var preferHeight: Int? = null
+
+    // Stage 2(HD 스트림 가로채기) 상태
+    private val captureLock = Any()
+    private var stage2Armed = false
+    private var stage2Active = false
+    private var stage2Token = 0
+    private var stage2Buffer: CapturedStreamBuffer? = null
+    private var stage2Stage1: StreamSelection? = null
+    private val preCaptured = ArrayList<Pair<String, Map<String, String>>>()
+    private val capturedHeaders = LinkedHashMap<String, String>()
+    private var diagnostics = PlaybackDiagnostics()
+    private var lastSourceText = ""
+    private var playerErrorRetried = false
 
     private val policy = PlayerFallbackPolicy()
     private var fallbackInProgress = false
@@ -196,10 +215,18 @@ class VideoPlayerActivity : AppCompatActivity() {
         btnForward.setOnClickListener { seekRelative(SEEK_STEP_MS) }
         btnSpeed.setOnClickListener { cycleSpeed() }
         btnQuality.setOnClickListener { showQualityMenu() }
+        btnQuality.setOnLongClickListener {
+            toast(lastSourceText.ifBlank { "ExoPlayer" })
+            true
+        }
         btnRotate.setOnClickListener { toggleOrientation() }
         btnWebMode.setOnClickListener {
             policy.onManualWebOpened()
             openWebInternal()
+        }
+        btnWebMode.setOnLongClickListener {
+            showDiagnosticsDialog()
+            true
         }
 
         seekBar.max = 1000
@@ -322,6 +349,20 @@ class VideoPlayerActivity : AppCompatActivity() {
 
             override fun onPlayerError(error: PlaybackException) {
                 if (destroyed) return
+                val code = CapturedStreamRules.sanitizeToken(error.errorCodeName.orEmpty()).ifBlank { "PLAYER_ERROR" }
+                diagnostics = diagnostics.copy(status = "PLAYER_ERROR", error = code)
+                val sel = currentSelection
+                if (!playerErrorRetried && sel != null && sel !is StreamSelection.WebFallback) {
+                    // 1회 재시도 전에 진단 정보(status/error)는 이미 보존했습니다.
+                    playerErrorRetried = true
+                    val pos = try {
+                        player?.currentPosition ?: 0L
+                    } catch (_: Exception) {
+                        0L
+                    }
+                    applySelection(sel, pos.coerceAtLeast(0L), announceResume = false)
+                    return
+                }
                 triggerFallback(FallbackTrigger.PLAYER_ERROR)
             }
         })
@@ -415,7 +456,8 @@ class VideoPlayerActivity : AppCompatActivity() {
         val wv = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = true
+            // Stage 2에서 유튜브 자체 플레이어가 무음 자동 재생되도록 허용합니다.
+            settings.mediaPlaybackRequiresUserGesture = false
             settings.loadWithOverviewMode = true
             settings.useWideViewPort = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
@@ -436,7 +478,34 @@ class VideoPlayerActivity : AppCompatActivity() {
                 return allowed.none { host == it || host.endsWith(".$it") }
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest
+            ): WebResourceResponse? {
+                try {
+                    val url = request.url?.toString()
+                    if (!url.isNullOrBlank() && CapturedStreamRules.isVideoplaybackUrl(url)) {
+                        onMediaRequest(url, request.requestHeaders)
+                    }
+                } catch (_: Exception) {
+                }
+                // WebView 자체 재생은 계속 진행시켜 YouTube 플레이어가 더 높은 화질도 요청하게 둡니다.
+                return null
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                // 무음 처리: 페이지가 뜨는 순간부터 모든 <video>를 음소거합니다.
+                try {
+                    view.evaluateJavascript(MUTE_JS, null)
+                } catch (_: Exception) {
+                }
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
+                try {
+                    view.evaluateJavascript(MUTE_JS, null)
+                } catch (_: Exception) {
+                }
                 if (destroyed || !awaitingExtraction) return
                 val token = extractToken
                 handler.postDelayed({
@@ -474,6 +543,10 @@ class VideoPlayerActivity : AppCompatActivity() {
         parsedJson = null
         currentSelection = null
         firstReadyForLoad = false
+        playerErrorRetried = false
+        lastSourceText = ""
+        resetStage2State()
+        diagnostics = PlaybackDiagnostics(id = currentVideoId)
         pendingStartMs = resumePositionFor(currentVideoId)
         if (pendingStartMs > 0L) {
             toast("이어보기 ${formatDuration(pendingStartMs)}부터 재생합니다")
@@ -504,6 +577,11 @@ class VideoPlayerActivity : AppCompatActivity() {
         extractPollCount = 0
         awaitingExtraction = true
         val token = extractToken
+        synchronized(captureLock) {
+            preCaptured.clear()
+            capturedHeaders.clear()
+            stage2Armed = true
+        }
         val url = if (attempt == 0) {
             "https://www.youtube.com/watch?v=$currentVideoId"
         } else {
@@ -526,16 +604,35 @@ class VideoPlayerActivity : AppCompatActivity() {
     private fun cancelExtraction() {
         awaitingExtraction = false
         extractToken++
+        synchronized(captureLock) {
+            stage2Armed = false
+            stage2Active = false
+            preCaptured.clear()
+        }
+        stage2Token++
         try {
             extractWebView?.stopLoading()
         } catch (_: Exception) {
         }
     }
 
+    private fun resetStage2State() {
+        synchronized(captureLock) {
+            stage2Armed = false
+            stage2Active = false
+            stage2Buffer = null
+            stage2Stage1 = null
+            preCaptured.clear()
+            capturedHeaders.clear()
+        }
+        stage2Token++
+    }
+
     private fun pollExtraction(token: Int) {
         val wv = extractWebView ?: return
         if (destroyed || token != extractToken || !awaitingExtraction) return
         try {
+            wv.evaluateJavascript(MUTE_JS, null)
             wv.evaluateJavascript(EXTRACT_JS) { raw ->
                 if (destroyed || token != extractToken || !awaitingExtraction) return@evaluateJavascript
                 val json = unwrapJsString(raw)
@@ -581,7 +678,21 @@ class VideoPlayerActivity : AppCompatActivity() {
     private fun handleExtractedJson(json: String) {
         if (destroyed) return
         parsedJson = json
+        val parsed = StreamSelector.parse(json)
+        val inv = StreamSelector.inventory(json)
+        diagnostics = diagnostics.copy(
+            stage = "1",
+            status = CapturedStreamRules.sanitizeToken(parsed.status).ifBlank { StreamSelector.REASON_NO_STREAMING_DATA },
+            cipherCount = inv.cipherCount,
+            maxAvailHeight = inv.maxAvailableHeight
+        )
         val selection = StreamSelector.select(json, preferHeight)
+        // Stage 1 이 고화질(>=720p) 평문 URL 을 찾으면 바로 재생, 아니면 Stage 2 가로채기로 넘어갑니다.
+        if (StreamSelector.shouldTryStage2(json, selection)) {
+            val stage1 = selection.takeIf { it !is StreamSelection.WebFallback }
+            startStage2(json, stage1, inv)
+            return
+        }
         when (selection) {
             is StreamSelection.WebFallback -> {
                 val retryable = selection.reason == StreamSelector.REASON_NO_PLAIN_URL ||
@@ -589,11 +700,156 @@ class VideoPlayerActivity : AppCompatActivity() {
                 if (retryable && PlayerFallbackPolicy.hasMoreExtractionAttempts(extractionAttempt)) {
                     startExtraction(extractionAttempt + 1)
                 } else {
+                    diagnostics = diagnostics.copy(status = selection.reason)
                     triggerFallback(PlayerFallbackPolicy.triggerForReason(selection.reason))
                 }
             }
             else -> applySelection(selection, pendingStartMs, announceResume = true)
         }
+    }
+
+    // ---------------------------------------------------------------- Stage 2 (HD 가로채기)
+
+    private data class Stage2Snapshot(
+        val captured: StreamSelection?,
+        val stage1: StreamSelection?,
+        val itags: List<Int>,
+        val sabrSeen: Boolean
+    )
+
+    /** WebView 네트워크 스레드에서 호출됩니다. videoplayback 요청 URL·헤더를 기록만 합니다. */
+    private fun onMediaRequest(url: String, requestHeaders: Map<String, String>?) {
+        if (destroyed) return
+        val filtered = CapturedStreamRules.filterPlaybackHeaders(requestHeaders)
+        synchronized(captureLock) {
+            if (stage2Active) {
+                val buffer = stage2Buffer ?: return
+                val now = SystemClock.elapsedRealtime()
+                val result = buffer.record(url, now)
+                if (result == CapturedStreamRules.RecordResult.ACCEPTED ||
+                    result == CapturedStreamRules.RecordResult.SABR_SKIPPED
+                ) {
+                    mergeHeadersLocked(filtered)
+                }
+            } else if (stage2Armed) {
+                if (preCaptured.size < PRE_CAPTURE_LIMIT) preCaptured.add(url to filtered)
+            }
+        }
+    }
+
+    private fun mergeHeadersLocked(headers: Map<String, String>) {
+        for ((k, v) in headers) {
+            if (v.isNotBlank()) capturedHeaders[k] = v
+        }
+    }
+
+    private fun startStage2(json: String, stage1: StreamSelection?, inv: StreamInventory) {
+        if (destroyed) return
+        val target = CapturedStreamRules.targetHeightFor(inv.maxAvailableHeight)
+        val now = SystemClock.elapsedRealtime()
+        val buffer = CapturedStreamBuffer(
+            metas = inv.metaByItag,
+            targetHeight = target,
+            startMs = now,
+            hardTimeoutMs = STAGE2_HARD_TIMEOUT_MS,
+            upgradeWaitMs = STAGE2_UPGRADE_WAIT_MS,
+            settleMs = STAGE2_SETTLE_MS
+        )
+        stage2Token++
+        val token = stage2Token
+        synchronized(captureLock) {
+            stage2Buffer = buffer
+            stage2Stage1 = stage1
+            stage2Active = true
+            stage2Armed = false
+            for ((u, h) in preCaptured) {
+                val r = buffer.record(u, now)
+                if (r == CapturedStreamRules.RecordResult.ACCEPTED ||
+                    r == CapturedStreamRules.RecordResult.SABR_SKIPPED
+                ) {
+                    mergeHeadersLocked(h)
+                }
+            }
+            preCaptured.clear()
+        }
+        diagnostics = diagnostics.copy(stage = "2", status = CapturedStreamRules.STATUS_CAPTURING)
+        loadingText.text = "고화질 스트림 가로채는 중…"
+        btnQuality.text = "HD…"
+        scheduleStage2Tick(token, 60L)
+    }
+
+    private fun scheduleStage2Tick(token: Int, delayMs: Long = STAGE2_TICK_MS) {
+        handler.postDelayed({
+            if (destroyed || token != stage2Token || !stage2Active) return@postDelayed
+            try {
+                extractWebView?.evaluateJavascript(STAGE2_JS, null)
+            } catch (_: Exception) {
+            }
+            val now = SystemClock.elapsedRealtime()
+            val tick: CaptureTick? = synchronized(captureLock) { stage2Buffer?.tick(now) }
+            if (tick == null) return@postDelayed
+            if (tick.shouldFinalize) {
+                finalizeStage2(token, tick.status)
+            } else {
+                scheduleStage2Tick(token, STAGE2_TICK_MS)
+            }
+        }, delayMs)
+    }
+
+    private fun finalizeStage2(token: Int, status: String) {
+        if (destroyed || token != stage2Token) return
+        val snap = synchronized(captureLock) {
+            val buffer = stage2Buffer
+            Stage2Snapshot(
+                captured = buffer?.buildSelection(preferHeight),
+                stage1 = stage2Stage1,
+                itags = buffer?.seenItags() ?: emptyList(),
+                sabrSeen = buffer?.sabrSeen == true
+            )
+        }
+        val chosen = CapturedStreamRules.chooseBetter(snap.captured, snap.stage1)
+        var finalStatus = status
+        if (chosen == null) {
+            finalStatus = when {
+                snap.sabrSeen -> CapturedStreamRules.STATUS_SABR_ONLY
+                status == CapturedStreamRules.STATUS_CAPTURING -> CapturedStreamRules.STATUS_NO_CAPTURE
+                else -> status
+            }
+        }
+        diagnostics = diagnostics.copy(
+            stage = "2",
+            status = finalStatus,
+            capturedItags = snap.itags,
+            sabrSeen = snap.sabrSeen
+        )
+        if (chosen == null) {
+            stopExtractorPage()
+            triggerFallback(
+                if (finalStatus == CapturedStreamRules.STATUS_SABR_ONLY) FallbackTrigger.NO_PLAIN_URL
+                else FallbackTrigger.TIMEOUT
+            )
+            return
+        }
+        // 확정 즉시 숨김 WebView 를 about:blank 로 내리는 것은 applySelection 끝에서 합니다.
+        applySelection(chosen, pendingStartMs, announceResume = true)
+    }
+
+    private fun showDiagnosticsDialog() {
+        val log = diagnostics.toShortLog().ifBlank { "진단 정보가 없습니다" }
+        AlertDialog.Builder(this)
+            .setTitle("재생 진단")
+            .setMessage(log)
+            .setPositiveButton("복사") { _, _ ->
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("test05 진단", log))
+                    toast("진단 로그를 복사했습니다")
+                } catch (_: Exception) {
+                    toast("복사하지 못했습니다")
+                }
+            }
+            .setNegativeButton("닫기", null)
+            .show()
     }
 
     private fun applySelection(selection: StreamSelection, startAtMs: Long, announceResume: Boolean) {
@@ -608,13 +864,19 @@ class VideoPlayerActivity : AppCompatActivity() {
         } catch (_: Exception) {
             ""
         }
+        val captured = if (selection.source == StreamSource.CAPTURED) {
+            synchronized(captureLock) { HashMap(capturedHeaders) }
+        } else {
+            emptyMap()
+        }
         val headers = LinkedHashMap<String, String>()
-        headers["Referer"] = "https://www.youtube.com/"
-        headers["Origin"] = "https://www.youtube.com"
+        headers["Referer"] = captured["Referer"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com/"
+        headers["Origin"] = captured["Origin"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com"
         if (cookie.isNotBlank()) headers["Cookie"] = cookie
+        val userAgent = captured["User-Agent"]?.takeIf { it.isNotBlank() } ?: PLAYER_UA
 
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(PLAYER_UA)
+            .setUserAgent(userAgent)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(30_000)
@@ -649,9 +911,14 @@ class VideoPlayerActivity : AppCompatActivity() {
             exo.setMediaSource(source)
             exo.playbackParameters = PlaybackParameters(currentSpeed)
             exo.prepare()
+            val sourceLabel = if (selection.source == StreamSource.CAPTURED) "HD가로채기" else "직접"
             if (startAtMs > 0L) {
                 exo.seekTo(startAtMs)
-                if (announceResume) toast("이어보기 ${formatDuration(startAtMs)}부터 재생합니다")
+                if (announceResume) {
+                    toast("이어보기 ${formatDuration(startAtMs)} · ${selection.qualityLabel} ($sourceLabel)")
+                }
+            } else if (announceResume) {
+                toast("ExoPlayer · ${selection.qualityLabel} ($sourceLabel)")
             }
             exo.playWhenReady = true
             updateQualityChip(selection)
@@ -663,7 +930,13 @@ class VideoPlayerActivity : AppCompatActivity() {
     }
 
     private fun stopExtractorPage() {
-        // 추출이 끝나면 숨김 WebView 의 watch 페이지가 자체 미디어를 더 받지 않게 비웁니다.
+        // 추출/가로채기가 끝나면 숨김 WebView 의 watch 페이지가 자체 미디어를 더 받지 않게 비웁니다.
+        synchronized(captureLock) {
+            stage2Armed = false
+            stage2Active = false
+            preCaptured.clear()
+        }
+        stage2Token++
         try {
             extractWebView?.stopLoading()
             extractWebView?.loadUrl("about:blank")
@@ -745,9 +1018,8 @@ class VideoPlayerActivity : AppCompatActivity() {
             menu.menu.add(0, QUALITY_OPTION_BASE + index, index + 1, option.label)
         }
         menu.setOnMenuItemClickListener { item ->
-            val selectionNow = currentSelection
-            if (selectionNow == null) return@setOnMenuItemClickListener true
-            val json = parsedJson ?: return@setOnMenuItemClickListener true
+            val selectionNow = currentSelection ?: return@setOnMenuItemClickListener true
+            val json = parsedJson
             val chosenHeight: Int? = if (item.itemId == QUALITY_AUTO_ID) {
                 null
             } else {
@@ -760,9 +1032,13 @@ class VideoPlayerActivity : AppCompatActivity() {
                 0L
             }
             val wasPlaying = player?.playWhenReady ?: true
-            val next = StreamSelector.select(json, chosenHeight)
-            if (next is StreamSelection.WebFallback) {
-                triggerFallback(PlayerFallbackPolicy.triggerForReason(next.reason))
+            val capturedNow: StreamSelection? = synchronized(captureLock) {
+                stage2Buffer?.buildSelection(chosenHeight)
+            }
+            val direct = if (json != null) StreamSelector.select(json, chosenHeight) else null
+            val next = CapturedStreamRules.chooseBetter(capturedNow, direct)
+            if (next == null || next is StreamSelection.WebFallback) {
+                toast("선택한 화질은 바로 재생할 수 없습니다")
             } else {
                 applySelection(next, keepPos, announceResume = false)
                 player?.playWhenReady = wasPlaying
@@ -774,8 +1050,11 @@ class VideoPlayerActivity : AppCompatActivity() {
     }
 
     private fun updateQualityChip(selection: StreamSelection) {
-        val text = if (preferHeight == null) "자동" else selection.qualityLabel
-        btnQuality.text = text.ifBlank { "자동" }
+        val label = selection.qualityLabel.ifBlank { "자동" }
+        btnQuality.text = label
+        val sourceLabel = if (selection.source == StreamSource.CAPTURED) "HD가로채기" else "직접"
+        lastSourceText = "ExoPlayer · $label ($sourceLabel)"
+        btnQuality.contentDescription = "화질 선택 · $lastSourceText"
     }
 
     private fun navigatePlaylist(delta: Int) {
@@ -882,6 +1161,11 @@ class VideoPlayerActivity : AppCompatActivity() {
 
     private fun triggerFallback(trigger: FallbackTrigger) {
         if (destroyed || fallbackInProgress) return
+        if (diagnostics.status.isBlank() || diagnostics.status == CapturedStreamRules.STATUS_OK ||
+            diagnostics.status == CapturedStreamRules.STATUS_CAPTURING
+        ) {
+            diagnostics = diagnostics.copy(status = trigger.name)
+        }
         if (!policy.onTrigger(trigger)) {
             // 자동 폴백을 이미 쓴 경우: 막힌 화면 대신 안내만 남기고 수동 전환을 유도합니다.
             loadingOverlay.visibility = View.GONE
@@ -900,6 +1184,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         hideControls()
         noticeText.text = policy.messageFor(trigger)
         noticeOverlay.visibility = View.VISIBLE
+        toast("웹 전환 · ${diagnostics.status.ifBlank { trigger.name }} · '웹으로 보기' 길게 눌러 진단 복사")
         handler.postDelayed({
             if (!destroyed) openWebInternal()
         }, FALLBACK_DELAY_MS)
@@ -1011,6 +1296,13 @@ class VideoPlayerActivity : AppCompatActivity() {
         private const val QUALITY_OPTION_BASE = 100
         private const val STATE_INDEX = "state_playlist_index"
 
+        // Stage 2(HD 가로채기) 타이밍/한도
+        private const val STAGE2_TICK_MS = 450L
+        private const val STAGE2_HARD_TIMEOUT_MS = 9_500L
+        private const val STAGE2_UPGRADE_WAIT_MS = 5_000L
+        private const val STAGE2_SETTLE_MS = 500L
+        private const val PRE_CAPTURE_LIMIT = 24
+
         /**
          * watch 페이지에서 ytInitialPlayerResponse 를 읽어 필요한 필드만 압축해 돌려줍니다.
          * window.ytInitialPlayerResponse 가 없으면 페이지 HTML 에서 중괄호를 맞춰가며 추출합니다.
@@ -1081,6 +1373,90 @@ class VideoPlayerActivity : AppCompatActivity() {
               } catch (e) {
                 return JSON.stringify({found:false, error:String(e)});
               }
+            })()
+        """.trimIndent()
+
+        /** 페이지의 모든 <video>를 음소거합니다(숨김 WebView 무음 필수). 새 <video>·재생 이벤트에도 즉시 적용. */
+        private val MUTE_JS = """
+            (function(){
+              try {
+                var muteAll = function(){
+                  var vs = document.querySelectorAll('video');
+                  for (var i = 0; i < vs.length; i++) {
+                    try { vs[i].muted = true; vs[i].volume = 0; } catch (e) {}
+                  }
+                };
+                muteAll();
+                if (!window.__t05MuteHooked) {
+                  window.__t05MuteHooked = true;
+                  try {
+                    document.addEventListener('play', function(ev){
+                      try {
+                        if (ev.target && ev.target.tagName === 'VIDEO') {
+                          ev.target.muted = true;
+                          ev.target.volume = 0;
+                        }
+                      } catch (e0) {}
+                    }, true);
+                    document.addEventListener('volumechange', function(ev){
+                      try {
+                        if (ev.target && ev.target.tagName === 'VIDEO' && (!ev.target.muted || ev.target.volume > 0)) {
+                          ev.target.muted = true;
+                          ev.target.volume = 0;
+                        }
+                      } catch (e1) {}
+                    }, true);
+                  } catch (e2) {}
+                  try {
+                    var mo = new MutationObserver(function(){ muteAll(); });
+                    mo.observe(document.documentElement, { childList: true, subtree: true });
+                  } catch (e3) {}
+                }
+              } catch (e) {}
+            })()
+        """.trimIndent()
+
+        /**
+         * Stage 2 주기 주입 스크립트:
+         * - 모든 <video> 무음 유지
+         * - movie_player 최고 화질(최대 hd1080)으로 강제
+         * - 일시정지면 muted 재생 시도 + 큰 재생 버튼 클릭
+         */
+        private val STAGE2_JS = """
+            (function(){
+              try {
+                var vs = document.querySelectorAll('video');
+                for (var i = 0; i < vs.length; i++) {
+                  var v = vs[i];
+                  try { v.muted = true; v.volume = 0; } catch (e0) {}
+                  try {
+                    if (v.paused || v.ended) {
+                      var pr = v.play();
+                      if (pr && pr.catch) { pr.catch(function(){}); }
+                    }
+                  } catch (e1) {}
+                }
+                var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                if (p) {
+                  try {
+                    var levels = (p.getAvailableQualityLevels && p.getAvailableQualityLevels()) || [];
+                    var best = levels.length ? levels[0] : 'hd1080';
+                    if ((best === 'highres' || best === 'hd2160' || best === 'hd1440') && levels.indexOf('hd1080') >= 0) {
+                      best = 'hd1080';
+                    }
+                    if (p.setPlaybackQualityRange) {
+                      try { p.setPlaybackQualityRange(best, best); } catch (e2) {}
+                    }
+                    if (p.setPlaybackQuality) {
+                      try { p.setPlaybackQuality(best); } catch (e3) {}
+                    }
+                  } catch (e4) {}
+                }
+                var btn = document.querySelector('.ytp-large-play-button');
+                if (btn) {
+                  try { if (btn.offsetParent !== null) btn.click(); } catch (e5) {}
+                }
+              } catch (e) {}
             })()
         """.trimIndent()
     }
