@@ -1,11 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="16dp">
-
-<EditText android:id="@+id/editFolderName" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="폴더 이름" android:inputType="text" />
-
-<EditText android:id="@+id/editFolderDate" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="날짜 (예: 2026.05)" android:inputType="text" />
-
-<EditText android:id="@+id/editFolderLocation" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="위치" android:inputType="text" />
-
-</LinearLayout> ===END===
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:padding="16dp">
+    <EditText android:id="@+id/editFolderName" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="폴더 이름" android:inputType="text" />
+    <EditText android:id="@+id/editFolderDate" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="날짜 (예: 2026.05)" android:inputType="text" />
+    <EditText android:id="@+id/editFolderLocation" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="위치" android:inputType="text" />
+</LinearLayout>

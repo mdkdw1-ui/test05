@@ -11,81 +11,76 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 object YouTubeUtils {
-private val executor = Executors.newFixedThreadPool(4)
-private val mainHandler = Handler(Looper.getMainLooper())
-private val bitmapCache = ConcurrentHashMap<String, Bitmap>()
+    private val executor = Executors.newFixedThreadPool(4)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val bitmapCache = ConcurrentHashMap<String, Bitmap>()
 
-private val idRegexes = listOf(
-    Regex("""(?:youtu\.be/|youtube\.com/(?:watch\?.*v=|embed/|v/|shorts/|live/))([A-Za-z0-9_-]{11})"""),
-    Regex("""[?&]v=([A-Za-z0-9_-]{11})""")
-)
-
-fun extractVideoId(input: String): String {
-    val text = input.trim()
-    for (regex in idRegexes) {
-        val match = regex.find(text)
-        if (match != null) return match.groupValues[1]
-    }
-    return ""
-}
-
-fun extractUrlFromSharedText(sharedText: String?): String {
-    if (sharedText.isNullOrBlank()) return ""
-    val urlMatch = Regex("""https?://\S+""").find(sharedText)
-    return urlMatch?.value?.trimEnd(')', ']', ',', '"', '\'') ?: sharedText.trim()
-}
-
-fun loadThumbnail(imageView: ImageView, videoId: String, placeholderRes: Int) {
-    imageView.tag = videoId
-    if (videoId.isBlank()) {
-        imageView.setImageResource(placeholderRes)
-        return
-    }
-    bitmapCache[videoId]?.let { cached ->
-        imageView.setImageBitmap(cached)
-        return
-    }
-    imageView.setImageResource(placeholderRes)
-
-    val candidates = listOf(
-        "[https://img.youtube.com/vi/$videoId/hqdefault.jpg](https://img.youtube.com/vi/$videoId/hqdefault.jpg)",
-        "[https://img.youtube.com/vi/$videoId/mqdefault.jpg](https://img.youtube.com/vi/$videoId/mqdefault.jpg)"
+    private val idRegexes = listOf(
+        Regex("""(?:youtu\.be/|youtube\.com/(?:watch\?.*v=|embed/|v/|shorts/|live/))([A-Za-z0-9_-]{11})"""),
+        Regex("""[?&]v=([A-Za-z0-9_-]{11})""")
     )
 
-    executor.execute {
-        var decoded: Bitmap? = null
-        for (urlStr in candidates) {
-            decoded = downloadBitmap(urlStr)
-            if (decoded != null) break
+    fun extractVideoId(input: String): String {
+        val text = input.trim()
+        for (regex in idRegexes) {
+            val match = regex.find(text)
+            if (match != null) return match.groupValues[1]
         }
-        if (decoded != null) {
-            bitmapCache[videoId] = decoded
-            mainHandler.post {
-                if (imageView.tag == videoId) {
-                    imageView.setImageBitmap(decoded)
+        return ""
+    }
+
+    fun extractUrlFromSharedText(sharedText: String?): String {
+        if (sharedText.isNullOrBlank()) return ""
+        val urlMatch = Regex("""https?://\S+""").find(sharedText)
+        return urlMatch?.value?.trimEnd(')', ']', ',', '"', '\'') ?: sharedText.trim()
+    }
+
+    fun watchUrl(videoId: String, fallbackUrl: String): String =
+        if (videoId.isNotBlank()) "https://www.youtube.com/watch?v=$videoId" else fallbackUrl
+
+    fun loadThumbnail(imageView: ImageView, videoId: String, placeholderRes: Int) {
+        imageView.tag = videoId
+        if (videoId.isBlank()) {
+            imageView.setImageResource(placeholderRes)
+            return
+        }
+        bitmapCache[videoId]?.let { cached ->
+            imageView.setImageBitmap(cached)
+            return
+        }
+        imageView.setImageResource(placeholderRes)
+        val candidates = listOf(
+            "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+            "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
+        )
+        executor.execute {
+            var decoded: Bitmap? = null
+            for (urlStr in candidates) {
+                decoded = downloadBitmap(urlStr)
+                if (decoded != null) break
+            }
+            if (decoded != null) {
+                bitmapCache[videoId] = decoded
+                mainHandler.post {
+                    if (imageView.tag == videoId) imageView.setImageBitmap(decoded)
                 }
             }
         }
     }
-}
 
-private fun downloadBitmap(urlStr: String): Bitmap? {
-    var conn: HttpURLConnection? = null
-    return try {
-        conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 6000
-            readTimeout = 6000
-            instanceFollowRedirects = true
+    private fun downloadBitmap(urlStr: String): Bitmap? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 6000
+                instanceFollowRedirects = true
+            }
+            conn.inputStream.use { input -> BitmapFactory.decodeStream(input) }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
         }
-        conn.inputStream.use { input ->
-            BitmapFactory.decodeStream(input)
-        }
-    } catch (_: Exception) {
-        null
-    } finally {
-        conn?.disconnect()
     }
-}
-
-
 }
