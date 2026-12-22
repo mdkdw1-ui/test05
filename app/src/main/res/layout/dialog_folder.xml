@@ -1,22 +1,11 @@
-<EditText android:hint="여행 이름 (예: 제주도 2026)" android:id="@+id/editFolderName" android:inputType="text" android:layout_height="wrap_content" android:layout_width="match_parent"/>
+<?xml version="1.0" encoding="utf-8"?>
 
-<EditText android:hint="날짜 (예: 2026.05.01~05.04)" android:id="@+id/editFolderDate" android:inputType="text" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent"/>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="16dp">
 
-<EditText android:hint="장소 (예: 제주, 부산)" android:id="@+id/editFolderLocation" android:inputType="text" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent"/>
+<EditText android:id="@+id/editFolderName" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="폴더 이름" />
 
-<TextView android:layout_height="wrap_content" android:layout_marginTop="12dp" android:layout_width="match_parent" android:text="대표 썸네일 선택" android:textAppearance="?attr/textAppearanceBodySmall"/>
+<EditText android:id="@+id/editFolderDate" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="날짜 (예: 2026.05)" />
 
-<Spinner android:id="@+id/spinnerCoverVideo" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:layout_width="match_parent"/>
+<EditText android:id="@+id/editFolderLocation" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="위치" />
 
-<LinearLayout android:layout_height="wrap_content" android:layout_width="match_parent" android:orientation="vertical" android:padding="16dp">
-
-    <Spinner android:id="@+id/spinnerVideoFolder" android:layout_height="wrap_content" android:layout_width="match_parent"/>
-
-    <EditText android:hint="유튜브 링크 (일부공개 링크 포함)" android:id="@+id/editVideoUrl" android:inputType="textUri" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent"/>
-
-    <EditText android:hint="제목" android:id="@+id/editVideoTitle" android:inputType="text" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent"/>
-
-    <EditText android:hint="메모" android:id="@+id/editVideoMemo" android:inputType="textMultiLine" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent"/>
-
-    <EditText android:hint="촬영 날짜 (예: 2026-05-02)" android:id="@+id/editVideoDate" android:inputType="date" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent"/>
-</LinearLayout>
+</LinearLayout> ===END===

@@ -17,52 +17,50 @@ namespace = "com.dsa.test05"
 compileSdk = 35
 
 defaultConfig {
-    applicationId = "com.dsa.test05"
-    minSdk = 26
-    targetSdk = 35
-    versionCode = 101
-    versionName = "1.01"
+applicationId = "com.dsa.test05"
+minSdk = 26
+targetSdk = 35
+versionCode = 102
+versionName = "1.02"
 }
 
 signingConfigs {
-    if (hasKeystore) {
-        create("release") {
-            storeFile = ksFile
-            storePassword = ksPassword
-            storeType = "PKCS12"
-            keyAlias = ksAlias
-            keyPassword = ksKeyPassword
-        }
-    }
+if (hasKeystore) {
+create("release") {
+storeFile = ksFile
+storePassword = ksPassword
+storeType = "PKCS12"
+keyAlias = ksAlias
+keyPassword = ksKeyPassword
+}
+}
 }
 
 buildTypes {
-    debug {
-        if (hasKeystore) {
-            signingConfig = signingConfigs.getByName("release")
-        }
-    }
-    release {
-        if (hasKeystore) {
-            signingConfig = signingConfigs.getByName("release")
-        }
-    }
+debug {
+if (hasKeystore) {
+signingConfig = signingConfigs.getByName("release")
+}
+}
+release {
+if (hasKeystore) {
+signingConfig = signingConfigs.getByName("release")
+}
+}
 }
 
 buildFeatures {
-    viewBinding = true
+viewBinding = true
 }
 
 compileOptions {
-    sourceCompatibility = JavaVersion.VERSION_17
-    targetCompatibility = JavaVersion.VERSION_17
+sourceCompatibility = JavaVersion.VERSION_17
+targetCompatibility = JavaVersion.VERSION_17
 }
 
 kotlinOptions {
-    jvmTarget = "17"
+jvmTarget = "17"
 }
-
-
 }
 
 dependencies {
