@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
+import android.util.LruCache
+import android.webkit.CookieManager
 import android.widget.ImageView
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -15,30 +17,32 @@ import java.util.concurrent.Executors
 object YouTubeUtils {
     private val executor = Executors.newFixedThreadPool(4)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val bitmapCache = ConcurrentHashMap<String, Bitmap>()
 
-    private val idRegexes = listOf(
-        Regex("""(?:youtu\.be/|youtube\.com/(?:watch\?.*v=|embed/|v/|shorts/|live/))([A-Za-z0-9_-]{11})"""),
-        Regex("""[?&]v=([A-Za-z0-9_-]{11})""")
-    )
-
-    fun extractVideoId(input: String): String {
-        val text = input.trim()
-        for (regex in idRegexes) {
-            val match = regex.find(text)
-            if (match != null) return match.groupValues[1]
+    private val bitmapCache: LruCache<String, Bitmap> = run {
+        val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
+        val cacheSize = (maxKb / 10).coerceIn(2 * 1024, 24 * 1024) // 2MB ~ 24MB
+        object : LruCache<String, Bitmap>(cacheSize) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
         }
-        return ""
     }
+    private val inFlight = ConcurrentHashMap.newKeySet<String>()
 
-    fun extractUrlFromSharedText(sharedText: String?): String {
-        if (sharedText.isNullOrBlank()) return ""
-        val urlMatch = Regex("""https?://\S+""").find(sharedText)
-        return urlMatch?.value?.trimEnd(')', ']', ',', '"', '\'') ?: sharedText.trim()
-    }
+    fun extractVideoId(input: String): String = YouTubeParser.extractVideoId(input)
+
+    fun extractUrlFromSharedText(sharedText: String?): String =
+        YouTubeParser.extractUrlFromSharedText(sharedText)
 
     fun watchUrl(videoId: String, fallbackUrl: String): String =
-        if (videoId.isNotBlank()) "https://www.youtube.com/watch?v=$videoId" else fallbackUrl
+        YouTubeParser.watchUrl(videoId, fallbackUrl)
+
+    /** 유튜브 웹 로그인 세션(쿠키)이 있는지 확인합니다. */
+    fun isLoggedIn(): Boolean = try {
+        val cookies = CookieManager.getInstance().getCookie("https://www.youtube.com") ?: ""
+        cookies.contains("SAPISID") || cookies.contains("LOGIN_INFO") ||
+            cookies.contains("__Secure-3PSID") || cookies.contains("__Secure-1PSID")
+    } catch (_: Exception) {
+        false
+    }
 
     fun loadThumbnail(imageView: ImageView, videoId: String, placeholderRes: Int) {
         imageView.tag = videoId
@@ -46,26 +50,37 @@ object YouTubeUtils {
             imageView.setImageResource(placeholderRes)
             return
         }
-        bitmapCache[videoId]?.let { cached ->
-            imageView.setImageBitmap(cached)
-            return
+        bitmapCache.get(videoId)?.let { cached ->
+            if (!cached.isRecycled) {
+                imageView.setImageBitmap(cached)
+                return
+            }
         }
         imageView.setImageResource(placeholderRes)
+        if (!inFlight.add(videoId)) return
+
         val candidates = listOf(
             "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
             "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
         )
         executor.execute {
             var decoded: Bitmap? = null
-            for (urlStr in candidates) {
-                decoded = downloadBitmap(urlStr)
-                if (decoded != null) break
-            }
-            if (decoded != null) {
-                bitmapCache[videoId] = decoded
-                mainHandler.post {
-                    if (imageView.tag == videoId) imageView.setImageBitmap(decoded)
+            try {
+                for (urlStr in candidates) {
+                    decoded = downloadBitmap(urlStr)
+                    if (decoded != null) break
                 }
+                if (decoded != null) {
+                    bitmapCache.put(videoId, decoded)
+                    val bmp = decoded
+                    mainHandler.post {
+                        if (imageView.tag == videoId && !bmp.isRecycled) {
+                            imageView.setImageBitmap(bmp)
+                        }
+                    }
+                }
+            } finally {
+                inFlight.remove(videoId)
             }
         }
     }
@@ -77,7 +92,9 @@ object YouTubeUtils {
                 connectTimeout = 6000
                 readTimeout = 6000
                 instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "test05-android")
             }
+            if (conn.responseCode !in 200..299) return null
             conn.inputStream.use { input -> BitmapFactory.decodeStream(input) }
         } catch (_: Exception) {
             null
@@ -88,7 +105,7 @@ object YouTubeUtils {
 
     /** 공개·일부공개 영상의 제목을 oEmbed로 가져옵니다. 비공개 영상은 실패해 null을 돌려줍니다. */
     fun fetchTitle(videoId: String, callback: (String?) -> Unit) {
-        if (videoId.isBlank()) {
+        if (!YouTubeParser.isValidVideoId(videoId)) {
             callback(null)
             return
         }
@@ -101,6 +118,7 @@ object YouTubeUtils {
                     .openConnection() as HttpURLConnection).apply {
                     connectTimeout = 6000
                     readTimeout = 6000
+                    setRequestProperty("User-Agent", "test05-android")
                 }
                 if (conn.responseCode == 200) {
                     val raw = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -111,7 +129,8 @@ object YouTubeUtils {
             } finally {
                 conn?.disconnect()
             }
-            mainHandler.post { callback(title) }
+            val result = title
+            mainHandler.post { callback(result) }
         }
     }
 }

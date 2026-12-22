@@ -1,9 +1,35 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 브랜드 기본 -->
     <color name="brand_navy">#123B5C</color>
     <color name="brand_teal">#0E7C7B</color>
     <color name="brand_teal_dark">#0A5E5D</color>
     <color name="brand_sand">#F4EFE6</color>
     <color name="brand_card">#FFFFFF</color>
     <color name="brand_private">#B3261E</color>
+    <color name="private_badge_bg">#B3261E</color>
+    <color name="fab_bg">#0E7C7B</color>
+
+    <!-- 라이트 테마 의미 색상 -->
+    <color name="page_bg">#F5F1E8</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_alt">#FBF8F1</color>
+    <color name="text_primary">#14212C</color>
+    <color name="text_secondary">#5C6875</color>
+    <color name="text_tertiary">#8B95A1</color>
+    <color name="card_stroke">#E6DFD2</color>
+    <color name="chip_bg">#FFFFFF</color>
+    <color name="chip_selected_bg">#0E7C7B</color>
+    <color name="chip_selected_text">#FFFFFF</color>
+    <color name="accent_soft">#DCEFEE</color>
+    <color name="header_start">#0E2E4A</color>
+    <color name="header_mid">#0E4D62</color>
+    <color name="header_end">#0E7C7B</color>
+    <color name="thumb_placeholder">#1B3146</color>
+    <color name="watched_bg">#1E7D5E</color>
+    <color name="swipe_watched">#1E8E6A</color>
+    <color name="swipe_delete">#C0392B</color>
+    <color name="badge_dark">#B3000000</color>
+    <color name="pill_dark">#33FFFFFF</color>
+    <color name="white">#FFFFFF</color>
 </resources>

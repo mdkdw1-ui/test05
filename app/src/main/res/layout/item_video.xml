@@ -4,10 +4,12 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:layout_marginBottom="14dp"
-    app:cardBackgroundColor="@color/brand_card"
-    app:cardCornerRadius="18dp"
+    android:clipToOutline="true"
+    android:foreground="?attr/selectableItemBackground"
+    app:cardBackgroundColor="@color/surface"
+    app:cardCornerRadius="20dp"
     app:cardElevation="3dp"
-    app:strokeColor="#E3DCCB"
+    app:strokeColor="@color/card_stroke"
     app:strokeWidth="1dp">
 
     <LinearLayout
@@ -23,34 +25,102 @@
                 android:id="@+id/thumbImage"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:background="@color/brand_navy"
+                android:background="@color/thumb_placeholder"
                 android:contentDescription="동영상 썸네일"
                 android:scaleType="centerCrop" />
 
-            <TextView
-                android:layout_width="56dp"
-                android:layout_height="56dp"
-                android:layout_gravity="center"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:gravity="center"
-                android:text="▶"
-                android:textColor="#FFFFFF"
-                android:textSize="30sp" />
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="76dp"
+                android:layout_gravity="bottom"
+                android:background="@drawable/bg_thumb_scrim" />
 
-            <TextView
-                android:id="@+id/privateBadge"
+            <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_gravity="top|start"
                 android:layout_margin="10dp"
-                android:background="@color/brand_private"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/privateBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_badge_private"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp"
+                    android:text="🔒 비공개"
+                    android:textColor="@color/white"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/watchedBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_badge_watched"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="3dp"
+                    android:text="✓ 시청 완료"
+                    android:textColor="@color/white"
+                    android:textSize="11sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </LinearLayout>
+
+            <CheckBox
+                android:id="@+id/selectionCheck"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|end"
+                android:layout_margin="6dp"
+                android:background="@drawable/bg_check_wrap"
+                android:buttonTint="@color/brand_teal"
+                android:clickable="false"
+                android:focusable="false"
+                android:padding="3dp"
+                android:scaleX="0.9"
+                android:scaleY="0.9"
+                android:visibility="gone" />
+
+            <ImageView
+                android:layout_width="58dp"
+                android:layout_height="58dp"
+                android:layout_gravity="center"
+                android:background="@drawable/bg_play_circle"
+                android:contentDescription="재생"
+                android:padding="15dp"
+                android:src="@drawable/ic_play_arrow"
+                android:tint="@color/white" />
+
+            <TextView
+                android:id="@+id/resumeBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|start"
+                android:layout_margin="10dp"
+                android:background="@drawable/bg_badge_dark"
                 android:paddingHorizontal="8dp"
-                android:paddingVertical="3dp"
-                android:text="🔒 비공개"
-                android:textColor="#FFFFFF"
-                android:textSize="12sp"
+                android:paddingVertical="4dp"
+                android:text="▶ 이어보기"
+                android:textColor="@color/white"
+                android:textSize="11sp"
                 android:textStyle="bold"
                 android:visibility="gone" />
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/watchProgress"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom"
+                android:max="100"
+                android:visibility="gone"
+                app:indicatorColor="@color/brand_teal"
+                app:trackColor="#40FFFFFF"
+                app:trackCornerRadius="0dp"
+                app:trackThickness="4dp" />
         </FrameLayout>
 
         <LinearLayout
@@ -73,42 +143,50 @@
                     android:ellipsize="end"
                     android:maxLines="2"
                     android:textAppearance="?attr/textAppearanceTitleMedium"
+                    android:textColor="@color/text_primary"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/metaText"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="3dp"
+                    android:layout_marginTop="4dp"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:textAppearance="?attr/textAppearanceBodySmall" />
+                    android:textAppearance="?attr/textAppearanceBodySmall"
+                    android:textColor="@color/text_secondary" />
 
                 <TextView
                     android:id="@+id/memoText"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="3dp"
+                    android:layout_marginTop="4dp"
                     android:ellipsize="end"
                     android:maxLines="2"
-                    android:textAppearance="?attr/textAppearanceBodyMedium" />
+                    android:textAppearance="?attr/textAppearanceBodyMedium"
+                    android:textColor="@color/text_secondary"
+                    android:visibility="gone" />
             </LinearLayout>
 
             <ImageButton
                 android:id="@+id/btnCopyLink"
-                android:layout_width="44dp"
-                android:layout_height="44dp"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="링크 복사"
-                app:srcCompat="@android:drawable/ic_menu_save" />
+                android:padding="9dp"
+                app:srcCompat="@drawable/ic_link"
+                app:tint="@color/text_tertiary" />
 
             <ImageButton
                 android:id="@+id/btnShareVideo"
-                android:layout_width="44dp"
-                android:layout_height="44dp"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="동영상 공유"
-                app:srcCompat="@android:drawable/ic_menu_share" />
+                android:padding="9dp"
+                app:srcCompat="@drawable/ic_share"
+                app:tint="@color/text_tertiary" />
         </LinearLayout>
     </LinearLayout>
 </com.google.android.material.card.MaterialCardView>

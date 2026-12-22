@@ -2,19 +2,23 @@ package com.dsa.test05
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
+import android.widget.ImageButton
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -22,56 +26,128 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.util.Locale
 
 /**
- * 앱 안에서 유튜브에 로그인해 내 비공개 영상을 보는 화면입니다.
- * 로그인 세션(쿠키)은 WebView에 저장돼 다음에도 유지됩니다.
- * 구글 로그인이 WebView에서 막히면 유튜브 앱으로 여는 버튼으로 우회할 수 있습니다.
+ * 앱 안에서 유튜브에 로그인해 내 비공개 영상을 보고, 내 동영상 목록을 수집하는 화면입니다.
+ * - 로그인 세션(쿠키)은 WebView에 저장돼 다음에도 유지됩니다.
+ * - 재생 화면에서는 이어보기 위치를 추적하고, 재생목록(이전/다음)으로 연속 재생할 수 있습니다.
+ * - 수집 중에는 수집 개수·이미 등록된 개수와 중지 버튼을 표시합니다.
  */
 class YouTubeWebActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var progress: ProgressBar
     private lateinit var titleText: TextView
+    private lateinit var subtitleText: TextView
+    private lateinit var errorPanel: View
+    private lateinit var errorText: TextView
+    private lateinit var collectPanel: View
+    private lateinit var collectStatusText: TextView
+    private lateinit var collectSubText: TextView
+    private lateinit var playlistBar: View
+    private lateinit var playlistIndexText: TextView
+    private lateinit var playlistTitleText: TextView
+    private lateinit var btnPlaylistPrev: ImageButton
+    private lateinit var btnPlaylistNext: ImageButton
+
     private var currentUrl: String = HOME_URL
+    private var startUrl: String = HOME_URL
     private var collectMode: Boolean = false
+    private var askOnLogin: Boolean = false
     private var collectStarted: Boolean = false
+    private var collectSession: Int = 0
     private var collectAttempts: Int = 0
     private var collectFallback: Boolean = false
     private var askedCollect: Boolean = false
     private var scrapeScheduled: Boolean = false
-    // 스크롤하며 모은 영상을 videoId 기준으로 누적합니다 (첫 화면만 가져오던 문제 수정).
-    private val collectedById = LinkedHashMap<String, JSONObject>()
+    private var collectedById = LinkedHashMap<String, JSONObject>()
     private var collectRounds: Int = 0
     private var noNewRounds: Int = 0
+    private val existingIds = HashSet<String>()
+    private var destroyed: Boolean = false
+    private var loginDialogShowing: Boolean = false
+    private var errorVisible: Boolean = false
+
+    private val playlistIds = ArrayList<String>()
+    private val playlistTitles = ArrayList<String>()
+    private var playlistIndex: Int = 0
+    private var currentVideoId: String = ""
+    private var trackingVideoId: String = ""
+    private var progressPolling: Boolean = false
+
     private val handler = Handler(Looper.getMainLooper())
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_youtube_web)
+        applySystemBarAppearance()
 
         val root = findViewById<View>(R.id.webRoot)
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+            )
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
 
         titleText = findViewById(R.id.webTitle)
+        subtitleText = findViewById(R.id.webSubtitle)
         progress = findViewById(R.id.webProgress)
         webView = findViewById(R.id.webView)
+        errorPanel = findViewById(R.id.webErrorPanel)
+        errorText = findViewById(R.id.webErrorText)
+        collectPanel = findViewById(R.id.collectPanel)
+        collectStatusText = findViewById(R.id.collectStatusText)
+        collectSubText = findViewById(R.id.collectSubText)
+        playlistBar = findViewById(R.id.playlistBar)
+        playlistIndexText = findViewById(R.id.playlistIndexText)
+        playlistTitleText = findViewById(R.id.playlistTitleText)
+        btnPlaylistPrev = findViewById(R.id.btnPlaylistPrev)
+        btnPlaylistNext = findViewById(R.id.btnPlaylistNext)
 
-        val startUrl = intent.getStringExtra(EXTRA_URL)?.takeIf { it.isNotBlank() } ?: HOME_URL
+        val rawUrl = intent.getStringExtra(EXTRA_URL).orEmpty().trim()
+        startUrl = if (rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true)) {
+            rawUrl
+        } else HOME_URL
+        currentUrl = startUrl
         val startTitle = intent.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: "유튜브"
         titleText.text = startTitle
-        currentUrl = startUrl
         collectMode = intent.getBooleanExtra(EXTRA_COLLECT, false)
+        askOnLogin = intent.getBooleanExtra(EXTRA_ASK_ON_LOGIN, false)
+
+        intent.getStringArrayListExtra(EXTRA_EXISTING_IDS)?.forEach { id ->
+            if (YouTubeParser.isValidVideoId(id)) existingIds.add(id)
+        }
+
+        val idsExtra = intent.getStringArrayListExtra(EXTRA_PLAYLIST_IDS).orEmpty()
+        val titlesExtra = intent.getStringArrayListExtra(EXTRA_PLAYLIST_TITLES).orEmpty()
+        for (i in idsExtra.indices) {
+            val id = idsExtra[i].trim()
+            if (!YouTubeParser.isValidVideoId(id)) continue
+            playlistIds.add(id)
+            playlistTitles.add(
+                titlesExtra.getOrNull(i)?.trim()?.takeIf { it.isNotBlank() } ?: "여행 동영상 $id"
+            )
+        }
+        playlistIndex = intent.getIntExtra(EXTRA_PLAYLIST_INDEX, 0)
+            .coerceIn(0, (playlistIds.size - 1).coerceAtLeast(0))
+        currentVideoId = YouTubeParser.extractVideoId(startUrl)
+            .ifBlank { intent.getStringExtra(EXTRA_VIDEO_ID).orEmpty().trim() }
+        if (playlistIds.isNotEmpty()) {
+            val idx = playlistIds.indexOf(currentVideoId)
+            if (idx >= 0) playlistIndex = idx
+        }
+        trackingVideoId = if (!collectMode && YouTubeParser.isValidVideoId(currentVideoId)) currentVideoId else ""
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -80,13 +156,15 @@ class YouTubeWebActivity : AppCompatActivity() {
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            databaseEnabled = true
             mediaPlaybackRequiresUserGesture = false
             loadWithOverviewMode = true
             useWideViewPort = true
             builtInZoomControls = true
             displayZoomControls = false
             cacheMode = WebSettings.LOAD_DEFAULT
+            allowFileAccess = false
+            allowContentAccess = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             // 기본 WebView UA의 "; wv" 표시는 구글 로그인을 막는 원인이 됩니다.
             userAgentString = userAgentString.replace("; wv", "")
             if (collectMode) {
@@ -94,31 +172,84 @@ class YouTubeWebActivity : AppCompatActivity() {
                 userAgentString = DESKTOP_UA
             }
         }
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val url = request.url.toString()
-                // 유튜브/구글 로그인 도메인은 안에서, 그 밖의 앱 링크는 밖으로 보냅니다.
-                val host = request.url.host.orEmpty()
+                val uri = request.url
+                val scheme = uri.scheme.orEmpty().lowercase(Locale.ROOT)
+                if (scheme != "http" && scheme != "https") {
+                    return try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        true
+                    } catch (_: Exception) {
+                        true
+                    }
+                }
+                // 유튜브/구글 도메인은 안에서, 그 밖의 주소는 밖으로 보냅니다.
+                val host = uri.host.orEmpty().lowercase(Locale.ROOT)
                 val domains = listOf(
                     "youtube.com", "youtu.be", "google.com", "google.co.kr",
-                    "gstatic.com", "googleapis.com", "ytimg.com"
+                    "gstatic.com", "googleapis.com", "ytimg.com", "googleusercontent.com",
+                    "ggpht.com", "googlevideo.com", "youtube-nocookie.com"
                 )
                 val inside = domains.any { host == it || host.endsWith(".$it") }
                 if (inside) return false
                 return try {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    startActivity(Intent(Intent.ACTION_VIEW, uri))
                     true
                 } catch (_: Exception) {
-                    false
+                    true
                 }
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                if (destroyed) return
                 currentUrl = url
-                CookieManager.getInstance().flush()
+                try {
+                    CookieManager.getInstance().flush()
+                } catch (_: Exception) {
+                }
+                hideError()
+                if (!collectMode) {
+                    val pageVideoId = YouTubeParser.extractVideoId(url)
+                    if (pageVideoId.isNotBlank()) {
+                        currentVideoId = pageVideoId
+                        trackingVideoId = pageVideoId
+                        val idx = playlistIds.indexOf(pageVideoId)
+                        if (idx >= 0) {
+                            playlistIndex = idx
+                            updatePlaylistUi()
+                        }
+                        startProgressPolling()
+                    }
+                }
                 val pageTitle = view.title
-                if (!pageTitle.isNullOrBlank() && !collectStarted) titleText.text = pageTitle
+                if (!collectStarted && !pageTitle.isNullOrBlank()) {
+                    titleText.text = pageTitle
+                }
+                updateSubtitle()
                 if (collectMode) onCollectPageFinished(url)
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError
+            ) {
+                if (destroyed) return
+                if (!request.isForMainFrame) return
+                showError("인터넷 연결을 확인해 주세요.\n(${error.description})")
+            }
+
+            override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                if (destroyed) return true
+                Toast.makeText(
+                    this@YouTubeWebActivity,
+                    "유튜브 화면이 종료되었습니다. 다시 열어 주세요",
+                    Toast.LENGTH_LONG
+                ).show()
+                finish()
+                return true
             }
         }
         webView.webChromeClient = object : WebChromeClient() {
@@ -128,81 +259,251 @@ class YouTubeWebActivity : AppCompatActivity() {
             }
         }
 
-        findViewById<Button>(R.id.btnWebBack).setOnClickListener { finish() }
-        findViewById<Button>(R.id.btnWebMyVideos).setOnClickListener {
+        findViewById<ImageButton>(R.id.btnWebBack).setOnClickListener { finish() }
+        findViewById<com.google.android.material.button.MaterialButton>(R.id.btnWebMyVideos).setOnClickListener {
             if (collectMode) {
-                collectStarted = false
-                askedCollect = true
-                collectAttempts = 0
-                collectFallback = false
-                collectedById.clear()
-                collectRounds = 0
-                noNewRounds = 0
-                startCollect()
+                if (collectStarted) {
+                    Toast.makeText(
+                        this@YouTubeWebActivity,
+                        "이미 수집 중입니다. 진행 패널의 '중지'를 눌러 주세요",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    askedCollect = true
+                    collectAttempts = 0
+                    collectFallback = false
+                    collectedById.clear()
+                    collectRounds = 0
+                    noNewRounds = 0
+                    startCollect()
+                }
             } else {
                 titleText.text = "내 동영상"
+                hideError()
                 webView.loadUrl(MY_VIDEOS_URL)
             }
         }
-        findViewById<Button>(R.id.btnWebLogin).setOnClickListener {
+        findViewById<com.google.android.material.button.MaterialButton>(R.id.btnWebLogin).setOnClickListener {
             titleText.text = "유튜브 로그인"
+            hideError()
             webView.loadUrl(LOGIN_URL)
         }
-        findViewById<Button>(R.id.btnWebOpenApp).setOnClickListener { openInYouTubeApp() }
+        findViewById<com.google.android.material.button.MaterialButton>(R.id.btnWebOpenApp).setOnClickListener {
+            openInYouTubeApp()
+        }
+        findViewById<com.google.android.material.button.MaterialButton>(R.id.btnStopCollect).setOnClickListener {
+            stopCollectAndReturn()
+        }
+        findViewById<com.google.android.material.button.MaterialButton>(R.id.btnWebRetry).setOnClickListener {
+            retryLoad()
+        }
+        btnPlaylistPrev.setOnClickListener { navigatePlaylist(-1) }
+        btnPlaylistNext.setOnClickListener { navigatePlaylist(1) }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (collectStarted) {
+                    AlertDialog.Builder(this@YouTubeWebActivity)
+                        .setTitle("수집 중지")
+                        .setMessage("내 동영상 수집을 중지하고 나갈까요?")
+                        .setPositiveButton("중지하고 나가기") { _, _ ->
+                            collectSession++
+                            collectStarted = false
+                            finish()
+                        }
+                        .setNegativeButton("계속 수집", null)
+                        .show()
+                    return
+                }
                 if (webView.canGoBack()) webView.goBack() else finish()
             }
         })
 
+        updatePlaylistUi()
+        updateSubtitle()
+
         if (savedInstanceState == null) {
-            webView.loadUrl(startUrl)
+            var initialUrl = startUrl
+            var resumePos = 0L
+            if (!collectMode && YouTubeParser.isValidVideoId(currentVideoId)) {
+                val withResume = buildWatchUrlWithResume(startUrl, currentVideoId)
+                initialUrl = withResume.first
+                resumePos = withResume.second
+            }
+            webView.loadUrl(initialUrl)
+            if (resumePos > 0L) {
+                Toast.makeText(
+                    this, "이어보기 ${formatDuration(resumePos)}부터 재생합니다", Toast.LENGTH_SHORT
+                ).show()
+            }
         } else {
-            webView.restoreState(savedInstanceState)
+            currentUrl = savedInstanceState.getString("current_url", startUrl) ?: startUrl
+            val restored = try {
+                webView.restoreState(savedInstanceState)
+            } catch (_: Exception) {
+                null
+            }
+            if (restored == null) webView.loadUrl(startUrl)
         }
     }
 
-
-    /**
-     * 로그인하면 추가할 동영상 목록이 자동으로 뜨게 합니다.
-     * 로그인 완료(유튜브 도메인 도달)를 감지하면 유튜브 스튜디오의
-     * 내 동영상 목록(비공개·일부공개 포함)으로 이동해 목록을 읽어
-     * 메인 화면의 선택창으로 돌려줍니다.
-     */
-    private fun isLoggedIn(): Boolean {
-        val cookies = CookieManager.getInstance().getCookie("https://www.youtube.com") ?: return false
-        return cookies.contains("SAPISID") || cookies.contains("LOGIN_INFO") ||
-            cookies.contains("__Secure-3PSID")
+    private fun applySystemBarAppearance() {
+        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !night
+        controller.isAppearanceLightNavigationBars = !night
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applySystemBarAppearance()
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun formatDuration(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val m = totalSec / 60
+        val s = totalSec % 60
+        val h = m / 60
+        return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m % 60, s)
+        else String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    private fun isLoggedIn(): Boolean = YouTubeUtils.isLoggedIn()
+
+    private fun updateSubtitle() {
+        val logged = isLoggedIn()
+        subtitleText.text = when {
+            collectStarted -> "내 동영상 수집 중 · ${if (logged) "로그인됨" else "로그인 필요"}"
+            playlistIds.size > 1 && currentVideoId.isNotBlank() ->
+                "재생목록 ${playlistIndex + 1}/${playlistIds.size} · ${if (logged) "로그인됨" else "로그인 전"}"
+            else -> if (logged) "YouTube 로그인됨 · 비공개 재생 가능" else "YouTube 로그인 전"
+        }
+    }
+
+    private fun updatePlaylistUi() {
+        val show = playlistIds.size > 1
+        playlistBar.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        playlistIndexText.text = "${playlistIndex + 1} / ${playlistIds.size}"
+        playlistTitleText.text = playlistTitles.getOrElse(playlistIndex) { "" }
+        val canPrev = playlistIndex > 0
+        val canNext = playlistIndex < playlistIds.size - 1
+        btnPlaylistPrev.isEnabled = canPrev
+        btnPlaylistPrev.alpha = if (canPrev) 1f else 0.35f
+        btnPlaylistNext.isEnabled = canNext
+        btnPlaylistNext.alpha = if (canNext) 1f else 0.35f
+    }
+
+    private fun navigatePlaylist(delta: Int) {
+        if (playlistIds.isEmpty()) return
+        val newIndex = playlistIndex + delta
+        if (newIndex !in playlistIds.indices) {
+            toast(if (delta > 0) "마지막 영상입니다" else "첫 번째 영상입니다")
+            return
+        }
+        playlistIndex = newIndex
+        val id = playlistIds[newIndex]
+        val title = playlistTitles.getOrElse(newIndex) { "여행 동영상 $id" }
+        currentVideoId = id
+        trackingVideoId = if (!collectMode) id else ""
+        titleText.text = title
+        updatePlaylistUi()
+        updateSubtitle()
+        hideError()
+        val (url, resumePos) = buildWatchUrlWithResume(YouTubeParser.canonicalWatchUrl(id), id)
+        if (resumePos > 0L) {
+            toast("이어보기 ${formatDuration(resumePos)}부터 재생합니다")
+        }
+        webView.loadUrl(url)
+        startProgressPolling()
+    }
+
+    /** 저장된 이어보기 위치가 있으면 watch URL에 t=초 를 붙여 돌려줍니다. */
+    private fun buildWatchUrlWithResume(fallbackUrl: String, videoId: String): Pair<String, Long> {
+        val base = YouTubeParser.watchUrl(videoId, fallbackUrl).ifBlank { HOME_URL }
+        val p = PlaybackStore.get(this, videoId) ?: return base to 0L
+        if (p.durationMs <= 0L) return base to 0L
+        if (p.positionMs < 5_000L || p.positionMs >= (p.durationMs * 0.95).toLong()) return base to 0L
+        val cleaned = Regex("([?&])t=[^&]*").replace(base, "\$1")
+            .replace(Regex("[?&]$"), "")
+        val sep = if (cleaned.contains('?')) "&" else "?"
+        return "$cleaned${sep}t=${p.positionMs / 1000L}s" to p.positionMs
+    }
+
+    // ---------------------------------------------------------------- 오류/재시도
+
+    private fun showError(message: String) {
+        errorVisible = true
+        errorText.text = message
+        errorPanel.visibility = View.VISIBLE
+        progress.visibility = View.GONE
+    }
+
+    private fun hideError() {
+        if (errorVisible) {
+            errorVisible = false
+            errorPanel.visibility = View.GONE
+        }
+    }
+
+    private fun retryLoad() {
+        hideError()
+        val target = if (currentUrl.startsWith("http://", true) || currentUrl.startsWith("https://", true)) {
+            currentUrl
+        } else startUrl
+        webView.loadUrl(target)
+    }
+
+    // ---------------------------------------------------------------- 내 동영상 수집
+
     private fun onCollectPageFinished(url: String) {
+        if (destroyed) return
         if (!collectStarted) {
             if (url.contains("accounts.google.com")) return
             if (!url.contains("youtube.com")) return
             if (!isLoggedIn()) {
-                // 로그인 안 된 상태로 목록 수집을 시작하면 빈 목록만 읽습니다.
-                if (!url.contains("accounts.google.com")) {
-                    titleText.text = "유튜브 로그인"
-                    webView.loadUrl(LOGIN_URL)
-                }
+                titleText.text = "유튜브 로그인"
+                updateSubtitle()
+                webView.loadUrl(LOGIN_URL)
                 return
             }
-            if (askedCollect) return
-            askedCollect = true
-            AlertDialog.Builder(this)
-                .setTitle("내 동영상 가져오기")
-                .setMessage("로그인된 유튜브 계정의 내 동영상 목록(비공개·일부공개 포함)을 가져올까요?")
-                .setPositiveButton("가져오기") { _, _ -> startCollect() }
-                .setNegativeButton("아니요") { _, _ ->
-                    titleText.text = "내 동영상"
-                    Toast.makeText(this, "상단 '내 동영상' 버튼으로 언제든 가져올 수 있습니다", Toast.LENGTH_LONG).show()
-                }
-                .setCancelable(false)
-                .show()
+            if (askOnLogin && !askedCollect) {
+                askedCollect = true
+                if (loginDialogShowing) return
+                loginDialogShowing = true
+                AlertDialog.Builder(this)
+                    .setTitle("내 동영상 가져오기")
+                    .setMessage("로그인된 유튜브 계정의 내 동영상 목록(비공개·일부공개 포함)을 가져올까요?")
+                    .setPositiveButton("가져오기") { _, _ ->
+                        loginDialogShowing = false
+                        startCollect()
+                    }
+                    .setNegativeButton("아니요") { _, _ ->
+                        loginDialogShowing = false
+                        titleText.text = "내 동영상"
+                        Toast.makeText(
+                            this,
+                            "상단 '내 동영상' 버튼으로 언제든 가져올 수 있습니다",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    .setOnCancelListener { loginDialogShowing = false }
+                    .setCancelable(false)
+                    .show()
+                return
+            }
+            startCollect()
             return
         }
-        if (url.contains("accounts.google.com")) return
+        if (url.contains("accounts.google.com")) {
+            updateSubtitle()
+            return
+        }
         when {
             url.contains("studio.youtube.com/channel/") && !url.contains("/videos") -> {
                 val channelId = Regex("/channel/(UC[A-Za-z0-9_-]+)").find(url)?.groupValues?.get(1)
@@ -220,28 +521,61 @@ class YouTubeWebActivity : AppCompatActivity() {
     }
 
     private fun scheduleScrape(studio: Boolean, delayMs: Long) {
-        if (scrapeScheduled) return
+        if (scrapeScheduled || destroyed) return
         scrapeScheduled = true
+        val session = collectSession
         handler.postDelayed({
             scrapeScheduled = false
-            if (studio) scrapeStudio() else scrapeFeedYou()
+            if (destroyed || session != collectSession || !collectStarted) return@postDelayed
+            if (studio) scrapeStudio(session) else scrapeFeedYou(session)
         }, delayMs)
     }
 
     private fun startCollect() {
-        if (collectStarted) return
+        if (destroyed) return
+        if (collectStarted) {
+            toast("이미 내 동영상을 수집하고 있습니다")
+            return
+        }
+        if (!isLoggedIn()) {
+            titleText.text = "유튜브 로그인"
+            updateSubtitle()
+            toast("먼저 유튜브에 로그인해 주세요")
+            webView.loadUrl(LOGIN_URL)
+            return
+        }
         collectStarted = true
+        collectSession++
         collectAttempts = 0
-        collectedById.clear()
         collectRounds = 0
         noNewRounds = 0
+        collectFallback = false
+        scrapeScheduled = false
+        collectedById.clear()
         titleText.text = "내 동영상 목록 가져오는 중…"
-        Toast.makeText(this, "로그인 확인 · 내 동영상 목록을 가져옵니다", Toast.LENGTH_SHORT).show()
+        collectPanel.visibility = View.VISIBLE
+        updateCollectPanel()
+        updateSubtitle()
+        hideError()
         webView.loadUrl(STUDIO_URL)
+        Toast.makeText(this, "로그인 확인 · 내 동영상 목록을 가져옵니다", Toast.LENGTH_SHORT).show()
     }
 
-    private fun scrapeStudio() {
-        if (isFinishing || isDestroyed) return
+    private fun updateCollectPanel() {
+        if (!collectStarted) {
+            collectPanel.visibility = View.GONE
+            return
+        }
+        collectPanel.visibility = View.VISIBLE
+        val total = collectedById.size
+        val existingCount = collectedById.keys.count { it in existingIds }
+        val newCount = total - existingCount
+        collectStatusText.text = if (total == 0) "내 동영상 목록 확인 중…" else "내 동영상 ${total}개 수집 중…"
+        collectSubText.text = "새 영상 ${newCount}개 · 이미 등록 ${existingCount}개 제외"
+    }
+
+    private fun scrapeStudio(session: Int) {
+        if (destroyed || isFinishing || isDestroyed || session != collectSession || !collectStarted) return
         val js = """
             (function(){
               var out=[]; var seen={};
@@ -275,11 +609,18 @@ class YouTubeWebActivity : AppCompatActivity() {
               return JSON.stringify(out);
             })()
         """.trimIndent()
-        webView.evaluateJavascript(js) { raw -> handleScrapeResult(raw, studio = true) }
+        try {
+            webView.evaluateJavascript(js) { raw ->
+                if (!destroyed && session == collectSession && collectStarted) {
+                    handleScrapeResult(raw, studio = true, session = session)
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
-    private fun scrapeFeedYou() {
-        if (isFinishing || isDestroyed) return
+    private fun scrapeFeedYou(session: Int) {
+        if (destroyed || isFinishing || isDestroyed || session != collectSession || !collectStarted) return
         val js = """
             (function(){
               var out=[]; var seen={};
@@ -294,10 +635,18 @@ class YouTubeWebActivity : AppCompatActivity() {
               return JSON.stringify(out.slice(0,100));
             })()
         """.trimIndent()
-        webView.evaluateJavascript(js) { raw -> handleScrapeResult(raw, studio = false) }
+        try {
+            webView.evaluateJavascript(js) { raw ->
+                if (!destroyed && session == collectSession && collectStarted) {
+                    handleScrapeResult(raw, studio = false, session = session)
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
-    private fun handleScrapeResult(raw: String?, studio: Boolean) {
+    private fun handleScrapeResult(raw: String?, studio: Boolean, session: Int) {
+        if (destroyed || session != collectSession || !collectStarted) return
         var json = "[]"
         try {
             val value = JSONTokener(raw ?: "null").nextValue()
@@ -309,10 +658,9 @@ class YouTubeWebActivity : AppCompatActivity() {
             val arr = JSONArray(json)
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val videoId = obj.optString("videoId")
-                if (videoId.length != 11) continue
+                val videoId = obj.optString("videoId").trim()
+                if (!YouTubeParser.isValidVideoId(videoId)) continue
                 val before = collectedById[videoId]
-                // 스튜디오에서 읽은 공개 상태가 더 정확하므로 빈 값으로 덮지 않습니다.
                 if (before == null) {
                     collectedById[videoId] = obj
                     added++
@@ -320,92 +668,251 @@ class YouTubeWebActivity : AppCompatActivity() {
                     obj.optString("visibility").isNotBlank()
                 ) {
                     collectedById[videoId] = obj
+                } else if (before.optString("title").isBlank() &&
+                    obj.optString("title").isNotBlank()
+                ) {
+                    collectedById[videoId] = obj
                 }
             }
         } catch (_: Exception) {
         }
         collectRounds++
+        updateCollectPanel()
+
         if (collectedById.isNotEmpty()) {
-            titleText.text = "내 동영상 ${collectedById.size}개 찾는 중…"
             if (added == 0) noNewRounds++ else noNewRounds = 0
-            // 새 영상이 더 안 나오거나 충분히 모았으면 끝냅니다.
             if (noNewRounds >= 2 || collectRounds >= 12) {
-                val out = JSONArray()
-                collectedById.values.forEach { out.put(it) }
-                setResult(RESULT_OK, Intent().putExtra(EXTRA_COLLECTED_JSON, out.toString()))
-                Toast.makeText(this, "동영상 ${collectedById.size}개를 찾았습니다", Toast.LENGTH_SHORT).show()
-                finish()
+                deliverCollected()
                 return
             }
+            scrollDown()
+            handler.postDelayed({
+                if (destroyed || session != collectSession || !collectStarted) return@postDelayed
+                if (studio) scrapeStudio(session) else scrapeFeedYou(session)
+            }, 1600)
+            return
+        }
+
+        collectAttempts++
+        when {
+            studio && collectAttempts < 6 -> {
+                scrollDown()
+                handler.postDelayed({
+                    if (destroyed || session != collectSession || !collectStarted) return@postDelayed
+                    scrapeStudio(session)
+                }, 2500)
+            }
+            studio && !collectFallback -> {
+                // 스튜디오에서 못 읽으면 내 동영상 피드에서라도 목록을 가져옵니다.
+                collectFallback = true
+                collectAttempts = 0
+                collectRounds = 0
+                noNewRounds = 0
+                webView.loadUrl(MY_VIDEOS_URL)
+            }
+            !studio && collectAttempts < 3 -> {
+                scrollDown()
+                scheduleScrape(studio = false, delayMs = 3000)
+            }
+            else -> collectFailed()
+        }
+    }
+
+    private fun scrollDown() {
+        if (destroyed) return
+        try {
             webView.evaluateJavascript(
                 "(function(){window.scrollTo(0,999999);document.querySelectorAll('*').forEach(function(e){if(e.scrollHeight>e.clientHeight+50)e.scrollTop=e.scrollHeight;});})()",
                 null
             )
-            handler.postDelayed({ if (studio) scrapeStudio() else scrapeFeedYou() }, 1600)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun buildCollectedJson(): JSONArray {
+        val out = JSONArray()
+        collectedById.values.forEach { out.put(it) }
+        return out
+    }
+
+    private fun deliverCollected() {
+        if (!collectStarted) return
+        val out = buildCollectedJson()
+        collectSession++
+        collectStarted = false
+        collectFallback = false
+        scrapeScheduled = false
+        collectPanel.visibility = View.GONE
+        updateSubtitle()
+        if (out.length() == 0) {
+            collectFailed()
             return
         }
-        collectAttempts++
-        if (studio && collectAttempts < 6) {
-            webView.evaluateJavascript("(function(){window.scrollTo(0,999999);document.querySelectorAll('*').forEach(function(e){if(e.scrollHeight>e.clientHeight+50)e.scrollTop=e.scrollHeight;});})()", null)
-            handler.postDelayed({ scrapeStudio() }, 2500)
-        } else if (studio && !collectFallback) {
-            // 스튜디오에서 못 읽으면 내 동영상 피드에서라도 목록을 가져옵니다.
-            collectFallback = true
-            collectAttempts = 0
-            collectRounds = 0
-            noNewRounds = 0
-            webView.loadUrl(MY_VIDEOS_URL)
-        } else if (!studio && collectAttempts < 3) {
-            webView.evaluateJavascript("(function(){window.scrollTo(0,999999);document.querySelectorAll('*').forEach(function(e){if(e.scrollHeight>e.clientHeight+50)e.scrollTop=e.scrollHeight;});})()", null)
-            scheduleScrape(studio = false, delayMs = 3000)
+        setResult(RESULT_OK, Intent().putExtra(EXTRA_COLLECTED_JSON, out.toString()))
+        Toast.makeText(this, "동영상 ${out.length()}개를 찾았습니다", Toast.LENGTH_SHORT).show()
+        finish()
+    }
+
+    private fun stopCollectAndReturn() {
+        if (!collectStarted) return
+        val out = buildCollectedJson()
+        collectSession++
+        collectStarted = false
+        collectFallback = false
+        scrapeScheduled = false
+        collectPanel.visibility = View.GONE
+        titleText.text = "내 동영상"
+        updateSubtitle()
+        if (out.length() > 0) {
+            setResult(RESULT_OK, Intent().putExtra(EXTRA_COLLECTED_JSON, out.toString()))
+            Toast.makeText(this, "동영상 ${out.length()}개를 가져왔습니다", Toast.LENGTH_SHORT).show()
+            finish()
         } else {
-            collectStarted = false
-            collectFallback = false
-            askedCollect = false
-            titleText.text = "내 동영상"
-            Toast.makeText(
-                this,
-                "동영상 목록을 찾지 못했습니다. 로그인 상태를 확인하고 '내 동영상' 버튼을 다시 눌러 주세요",
-                Toast.LENGTH_LONG
-            ).show()
+            Toast.makeText(this, "수집을 중지했습니다", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun collectFailed() {
+        collectSession++
+        collectStarted = false
+        collectFallback = false
+        scrapeScheduled = false
+        collectPanel.visibility = View.GONE
+        titleText.text = "내 동영상"
+        updateSubtitle()
+        if (destroyed || isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle("동영상을 가져오지 못했습니다")
+            .setMessage("로그인 상태와 인터넷 연결을 확인한 뒤 다시 시도해 주세요.")
+            .setPositiveButton("다시 시도") { _, _ ->
+                askedCollect = true
+                startCollect()
+            }
+            .setNegativeButton("닫기", null)
+            .show()
+    }
+
+    // ---------------------------------------------------------------- 재생 위치 추적
+
+    private val progressRunnable = object : Runnable {
+        override fun run() {
+            if (destroyed || !progressPolling) return
+            captureProgress()
+            handler.postDelayed(this, 2500L)
+        }
+    }
+
+    private fun startProgressPolling() {
+        if (collectMode || progressPolling || destroyed) return
+        progressPolling = true
+        handler.removeCallbacks(progressRunnable)
+        handler.postDelayed(progressRunnable, 2500L)
+    }
+
+    private fun stopProgressPolling() {
+        progressPolling = false
+        handler.removeCallbacks(progressRunnable)
+    }
+
+    private fun captureProgress() {
+        if (destroyed || collectMode) return
+        val videoId = trackingVideoId
+        if (!YouTubeParser.isValidVideoId(videoId)) return
+        try {
+            webView.evaluateJavascript(
+                "(function(){var v=document.querySelector('video');if(!v||!isFinite(v.currentTime))return '';return JSON.stringify({t:Math.round(v.currentTime*1000),d:Math.round((v.duration||0)*1000),e:!!v.ended});})()"
+            ) { raw ->
+                if (destroyed || raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
+                try {
+                    val unwrapped = JSONTokener(raw).nextValue()
+                    val jsonStr = when (unwrapped) {
+                        is String -> unwrapped
+                        is JSONObject -> unwrapped.toString()
+                        else -> return@evaluateJavascript
+                    }
+                    if (jsonStr.isBlank()) return@evaluateJavascript
+                    val obj = JSONObject(jsonStr)
+                    val t = obj.optLong("t", -1L)
+                    val d = obj.optLong("d", 0L)
+                    val ended = obj.optBoolean("e", false)
+                    if (t >= 0L && d > 0L) {
+                        val urlId = YouTubeParser.extractVideoId(currentUrl)
+                        if (urlId.isBlank() || urlId == videoId) {
+                            PlaybackStore.record(this@YouTubeWebActivity, videoId, t, d, ended)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 
     private fun openInYouTubeApp() {
-        val url = currentUrl.ifBlank { HOME_URL }
+        val raw = currentUrl
+        val uri = try {
+            Uri.parse(raw)
+        } catch (_: Exception) {
+            null
+        }
+        val scheme = uri?.scheme.orEmpty().lowercase(Locale.ROOT)
+        val safeUri = if ((scheme == "http" || scheme == "https") && uri != null) uri else Uri.parse(HOME_URL)
         try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, safeUri).apply {
                 setPackage("com.google.android.youtube")
             }
             startActivity(intent)
         } catch (_: Exception) {
             try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                startActivity(Intent(Intent.ACTION_VIEW, safeUri))
             } catch (_: Exception) {
-                Toast.makeText(this, "열 수 있는 앱이 없습니다", Toast.LENGTH_SHORT).show()
+                toast("열 수 있는 앱이 없습니다")
             }
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        outState.putString("current_url", currentUrl)
+        try {
+            webView.saveState(outState)
+        } catch (_: Exception) {
+        }
     }
 
     override fun onPause() {
         super.onPause()
-        CookieManager.getInstance().flush()
+        captureProgress()
+        stopProgressPolling()
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Exception) {
+        }
         webView.onPause()
     }
 
     override fun onResume() {
         super.onResume()
         webView.onResume()
+        if (!collectMode && YouTubeParser.isValidVideoId(trackingVideoId)) {
+            startProgressPolling()
+        }
+        updateSubtitle()
     }
 
     override fun onDestroy() {
+        destroyed = true
         handler.removeCallbacksAndMessages(null)
-        webView.destroy()
+        stopProgressPolling()
+        try {
+            webView.stopLoading()
+            webView.webViewClient = WebViewClient()
+            webView.webChromeClient = null
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.removeAllViews()
+            webView.destroy()
+        } catch (_: Exception) {
+        }
         super.onDestroy()
     }
 
@@ -413,7 +920,13 @@ class YouTubeWebActivity : AppCompatActivity() {
         const val EXTRA_URL = "extra_url"
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_COLLECT = "extra_collect"
+        const val EXTRA_ASK_ON_LOGIN = "extra_ask_on_login"
+        const val EXTRA_EXISTING_IDS = "extra_existing_ids"
         const val EXTRA_COLLECTED_JSON = "extra_collected_json"
+        const val EXTRA_VIDEO_ID = "extra_video_id"
+        const val EXTRA_PLAYLIST_IDS = "extra_playlist_ids"
+        const val EXTRA_PLAYLIST_TITLES = "extra_playlist_titles"
+        const val EXTRA_PLAYLIST_INDEX = "extra_playlist_index"
         const val STUDIO_URL = "https://studio.youtube.com/"
         const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
