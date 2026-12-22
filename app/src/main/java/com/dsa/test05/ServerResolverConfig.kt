@@ -25,6 +25,7 @@ object ServerResolverRules {
     const val MIN_MAX_HEIGHT = 144
     const val MAX_MAX_HEIGHT = 4320
     const val PATH_PRIVATE_RESOLVE = "/private-resolve"
+    const val PATH_PRIVATE_COOKIES = "/private-cookies"
     const val HEADER_API_KEY = "X-API-Key"
 
     private const val MAX_URL_LENGTH = 512
@@ -123,6 +124,12 @@ object ServerResolverRules {
     fun buildTestUrl(baseUrl: String?): String? {
         val base = normalizeBaseUrl(baseUrl) ?: return null
         return "$base$PATH_PRIVATE_RESOLVE"
+    }
+
+    /** 내 쿠키 업로드용 `{baseUrl}/private-cookies` 주소(POST). */
+    fun buildCookiesUrl(baseUrl: String?): String? {
+        val base = normalizeBaseUrl(baseUrl) ?: return null
+        return "$base$PATH_PRIVATE_COOKIES"
     }
 
     /**

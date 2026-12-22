@@ -77,6 +77,19 @@
         android:textSize="13sp"
         app:cornerRadius="12dp" />
 
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnSendCookies"
+        style="@style/Widget.Material3.Button.TonalButton"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:minHeight="40dp"
+        android:text="내 쿠키 서버로 전송"
+        android:textSize="13sp"
+        app:cornerRadius="12dp" />
+
     <TextView
         android:id="@+id/serverTestResult"
         android:layout_width="match_parent"
@@ -89,7 +102,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="10dp"
-        android:text="주소와 토큰은 이 폰의 앱 내부(server_prefs)에만 저장되며 백업·진단·로그에 포함되지 않습니다."
+        android:text="주소와 토큰은 이 폰의 앱 내부(server_prefs)에만 저장되며 백업·진단·로그에 포함되지 않습니다.\n내 쿠키 서버로 전송을 누르면 이 폰에서 로그인된 YouTube 쿠키를 위 서버로만 보내며, 앱에는 저장하지 않습니다."
         android:textColor="@color/text_tertiary"
         android:textSize="11sp" />
 </LinearLayout>

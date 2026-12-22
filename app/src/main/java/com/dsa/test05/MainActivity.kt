@@ -20,6 +20,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.widget.BaseAdapter
 import android.widget.CheckBox
 import android.widget.EditText
@@ -1703,6 +1704,7 @@ class MainActivity : AppCompatActivity() {
         val editToken = view.findViewById<TextInputEditText>(R.id.editServerToken)
         val testResult = view.findViewById<TextView>(R.id.serverTestResult)
         val btnTest = view.findViewById<MaterialButton>(R.id.btnServerTest)
+        val btnSendCookies = view.findViewById<MaterialButton>(R.id.btnSendCookies)
 
         switchEnabled.isChecked = current.enabled
         editUrl.setText(current.baseUrl)
@@ -1755,6 +1757,54 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             }, "stage0-test").start()
+        }
+
+        // 이미 로그인된 WebView 쿠키를 Netscape cookies.txt 로 뽑아 서버 POST /private-cookies 로 전송.
+        // 쿠키 원문은 메모리에서 요청 본문으로만 쓰고 상태 문구·토스트·저장소·로그 어디에도 남기지 않습니다.
+        btnSendCookies.setOnClickListener {
+            val base = ServerResolverRules.normalizeBaseUrl(editUrl.text?.toString())
+            val token = ServerResolverRules.normalizeToken(editToken.text?.toString())
+            if (base == null) {
+                testResult.text = "서버 주소를 http:// 또는 https://로 입력하세요"
+                testResult.setTextColor(ContextCompat.getColor(this, R.color.brand_private))
+                return@setOnClickListener
+            }
+            if (token.isEmpty()) {
+                testResult.text = "API 토큰을 입력하세요"
+                testResult.setTextColor(ContextCompat.getColor(this, R.color.brand_private))
+                return@setOnClickListener
+            }
+            // CookieManager 는 메인 스레드에서 읽고, 원문은 이 지역 변수에만 둡니다.
+            val cookieManager = CookieManager.getInstance()
+            val rawByUrl = LinkedHashMap<String, String?>()
+            for (url in NetscapeCookieFormatter.COOKIE_URLS) {
+                rawByUrl[url] = cookieManager.getCookie(url)
+            }
+            val cookies = NetscapeCookieFormatter.merge(rawByUrl)
+            if (!NetscapeCookieFormatter.hasYouTubeAuthCookie(cookies)) {
+                testResult.text = "먼저 내 동영상 목록에서 YouTube 로그인을 완료해 주세요."
+                testResult.setTextColor(ContextCompat.getColor(this, R.color.brand_private))
+                toast("YouTube 로그인이 필요합니다")
+                return@setOnClickListener
+            }
+            val cookiesTxt = NetscapeCookieFormatter.format(cookies)
+            btnSendCookies.isEnabled = false
+            btnSendCookies.text = "전송 중…"
+            testResult.text = "서버로 쿠키를 전송하는 중…"
+            val cfg = ServerResolverConfig(enabled = true, baseUrl = base, apiToken = token)
+            Thread({
+                val result = PrivateResolveClient.uploadCookies(cfg, cookiesTxt)
+                uiHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    btnSendCookies.isEnabled = true
+                    btnSendCookies.text = "내 쿠키 서버로 전송"
+                    testResult.text = result.message
+                    testResult.setTextColor(
+                        ContextCompat.getColor(this, if (result.ok) R.color.brand_teal else R.color.brand_private)
+                    )
+                    toast(result.message)
+                }
+            }, "cookie-upload").start()
         }
 
         val dialog = AlertDialog.Builder(this)

@@ -484,4 +484,227 @@ class PrivateResolveClientTest {
         assertEquals(PrivateResolveClient.STATUS_ERROR, io.status)
         assertTrue(io.message.contains("연결할 수 없"))
     }
+
+    // ---------------------------------------------------------------- 쿠키 업로드
+
+    private val cookieValue = "COOKIE_SECRET_VALUE_987"
+    private val cookiesTxt =
+        "# Netscape HTTP Cookie File\n" +
+            ".youtube.com\tTRUE\t/\tTRUE\t1831536000\tSAPISID\t$cookieValue\n"
+
+    @Test
+    fun buildCookiesUrlAppendsPathAndNormalizesBase() {
+        assertEquals(
+            "https://example.com/private-cookies",
+            ServerResolverRules.buildCookiesUrl("https://example.com/")
+        )
+        assertEquals(
+            "http://example.com:8000/api/private-cookies",
+            ServerResolverRules.buildCookiesUrl("http://example.com:8000/api/")
+        )
+        assertEquals(null, ServerResolverRules.buildCookiesUrl("ftp://example.com"))
+        assertEquals(null, ServerResolverRules.buildCookiesUrl(""))
+    }
+
+    @Test
+    fun uploadCookiesPostsExpectedUrlHeadersBodyAndMapsSuccess() {
+        var seenUrl = ""
+        var seenHeaders: Map<String, String> = emptyMap()
+        var seenBody = ""
+        var seenConnect = 0
+        var seenRead = 0
+        val poster = ServerHttpPoster { url, headers, body, connect, read ->
+            seenUrl = url
+            seenHeaders = headers
+            seenBody = body
+            seenConnect = connect
+            seenRead = read
+            ServerHttpResult(200, "{\"ok\":true,\"cookieCount\":3,\"hasAuth\":true}")
+        }
+        val result = PrivateResolveClient.uploadCookies(config(), cookiesTxt, poster)
+        assertTrue(result.ok)
+        assertEquals(PrivateResolveClient.STATUS_COOKIE_OK, result.status)
+        assertEquals("쿠키 3개 서버 전송 완료!", result.message)
+        assertEquals("https://server.example.com/private-cookies", seenUrl)
+        assertEquals(token, seenHeaders["X-API-Key"])
+        assertEquals("application/json; charset=utf-8", seenHeaders["Content-Type"])
+        assertEquals(PrivateResolveClient.UPLOAD_CONNECT_TIMEOUT_MS, seenConnect)
+        assertEquals(PrivateResolveClient.UPLOAD_READ_TIMEOUT_MS, seenRead)
+
+        val json = JSONObject(seenBody)
+        assertEquals(cookiesTxt, json.getString("cookiesTxt"))
+        assertEquals(1, json.length())
+
+        // 결과 문자열에는 쿠키·토큰이 들어가지 않는다
+        val text = result.toString()
+        assertFalse(text.contains(cookieValue))
+        assertFalse(text.contains(token))
+        assertFalse(text.contains("SAPISID"))
+    }
+
+    @Test
+    fun uploadCookiesMaps401And503And404AndMissingAuthToKoreanMessages() {
+        fun uploadWith(status: Int, body: String): CookieUploadResult =
+            PrivateResolveClient.uploadCookies(config(), cookiesTxt) { _, _, _, _, _ ->
+                ServerHttpResult(status, body)
+            }
+
+        val r401 = uploadWith(401, errorJson("UNAUTHORIZED"))
+        assertFalse(r401.ok)
+        assertEquals("토큰 불일치 (401)", r401.message)
+        assertEquals(PrivateResolveClient.STATUS_401, r401.status)
+
+        val r503 = uploadWith(503, errorJson("DISABLED"))
+        assertFalse(r503.ok)
+        assertEquals("서버 토큰 미설정 (503)", r503.message)
+        assertEquals(PrivateResolveClient.STATUS_DISABLED, r503.status)
+
+        val r404 = uploadWith(404, "not found")
+        assertFalse(r404.ok)
+        assertEquals("서버 업데이트 필요 (git pull)", r404.message)
+        assertEquals(PrivateResolveClient.STATUS_NOT_FOUND, r404.status)
+
+        val rMissing = uploadWith(400, errorJson("MISSING_AUTH"))
+        assertFalse(rMissing.ok)
+        assertEquals(
+            "YouTube 로그인 쿠키가 부족합니다. 로그인 후 다시 시도하세요.",
+            rMissing.message
+        )
+        assertEquals(PrivateResolveClient.STATUS_COOKIE_MISSING_AUTH, rMissing.status)
+
+        val rInvalid = uploadWith(400, errorJson("INVALID_COOKIES"))
+        assertFalse(rInvalid.ok)
+        assertEquals(PrivateResolveClient.STATUS_COOKIE_INVALID, rInvalid.status)
+        assertTrue(rInvalid.message.contains("400"))
+
+        val rLarge = uploadWith(413, errorJson("TOO_LARGE"))
+        assertFalse(rLarge.ok)
+        assertEquals(PrivateResolveClient.STATUS_COOKIE_TOO_LARGE, rLarge.status)
+        assertTrue(rLarge.message.contains("413"))
+
+        val rStore = uploadWith(500, errorJson("STORE_FAILED"))
+        assertFalse(rStore.ok)
+        assertEquals(PrivateResolveClient.STATUS_ERROR, rStore.status)
+        assertTrue(rStore.message.contains("500"))
+
+        val r403 = uploadWith(403, "forbidden")
+        assertFalse(r403.ok)
+        assertEquals(PrivateResolveClient.STATUS_401, r403.status)
+
+        val rGarbled = uploadWith(200, "{broken")
+        assertFalse(rGarbled.ok)
+        assertEquals(PrivateResolveClient.STATUS_ERROR, rGarbled.status)
+
+        val rNotOk = uploadWith(200, "{\"ok\":false}")
+        assertFalse(rNotOk.ok)
+        assertEquals(PrivateResolveClient.STATUS_ERROR, rNotOk.status)
+
+        val rOther = uploadWith(502, "bad gateway")
+        assertFalse(rOther.ok)
+        assertTrue(rOther.message.contains("502"))
+    }
+
+    @Test
+    fun uploadCookiesValidatesConfigAndCookiesBeforeNetwork() {
+        var called = false
+        val neverCalled = ServerHttpPoster { _, _, _, _, _ ->
+            called = true
+            ServerHttpResult(200, "{\"ok\":true,\"cookieCount\":1}")
+        }
+        val badUrl = PrivateResolveClient.uploadCookies(config(url = "not-a-url"), cookiesTxt, neverCalled)
+        assertFalse(badUrl.ok)
+        assertEquals("BAD_CONFIG", badUrl.status)
+
+        val noToken = PrivateResolveClient.uploadCookies(config(key = ""), cookiesTxt, neverCalled)
+        assertFalse(noToken.ok)
+        assertEquals("BAD_CONFIG", noToken.status)
+
+        val blankCookies = PrivateResolveClient.uploadCookies(config(), "   ", neverCalled)
+        assertFalse(blankCookies.ok)
+        assertEquals(PrivateResolveClient.STATUS_COOKIE_MISSING_AUTH, blankCookies.status)
+        assertEquals(
+            "YouTube 로그인 쿠키가 부족합니다. 로그인 후 다시 시도하세요.",
+            blankCookies.message
+        )
+
+        val noHeader = PrivateResolveClient.uploadCookies(config(), "SAPISID=x", neverCalled)
+        assertFalse(noHeader.ok)
+        assertEquals(PrivateResolveClient.STATUS_COOKIE_MISSING_AUTH, noHeader.status)
+
+        assertFalse(called)
+    }
+
+    @Test
+    fun uploadCookiesMapsNetworkFailuresAndNeverLeaksSecrets() {
+        val timedOut = PrivateResolveClient.uploadCookies(config(), cookiesTxt) { _, _, _, _, _ ->
+            ServerHttpResult(timedOut = true)
+        }
+        assertFalse(timedOut.ok)
+        assertEquals(PrivateResolveClient.STATUS_TIMEOUT, timedOut.status)
+        assertTrue(timedOut.message.contains("초과"))
+
+        val timeoutThrown = PrivateResolveClient.uploadCookies(config(), cookiesTxt) { _, _, _, _, _ ->
+            throw SocketTimeoutException("timeout $token $cookieValue")
+        }
+        assertFalse(timeoutThrown.ok)
+        assertEquals(PrivateResolveClient.STATUS_TIMEOUT, timeoutThrown.status)
+
+        val io = PrivateResolveClient.uploadCookies(config(), cookiesTxt) { _, _, _, _, _ ->
+            ServerHttpResult(ioError = true)
+        }
+        assertFalse(io.ok)
+        assertEquals(PrivateResolveClient.STATUS_ERROR, io.status)
+        assertTrue(io.message.contains("연결할 수 없"))
+
+        val thrown = PrivateResolveClient.uploadCookies(config(), cookiesTxt) { _, _, _, _, _ ->
+            throw RuntimeException("boom $token $cookieValue https://server.example.com")
+        }
+        assertFalse(thrown.ok)
+        assertEquals(PrivateResolveClient.STATUS_ERROR, thrown.status)
+
+        val results = listOf(timedOut, timeoutThrown, io, thrown)
+        results.forEach { result ->
+            val text = result.toString()
+            assertFalse(text.contains(token))
+            assertFalse(text.contains(cookieValue))
+            assertFalse(text.contains("server.example.com"))
+        }
+    }
+
+    @Test
+    fun uploadCookiesMessagesNeverContainCookiesTokenOrUrl() {
+        val secrets = listOf(
+            cookieValue, token, "SAPISID", "server.example.com", "https://", "X-API-Key"
+        )
+        val responses = listOf(
+            ServerHttpResult(200, "{\"ok\":true,\"cookieCount\":2,\"hasAuth\":true}"),
+            ServerHttpResult(401, errorJson("UNAUTHORIZED")),
+            ServerHttpResult(503, errorJson("DISABLED")),
+            ServerHttpResult(404, "not found"),
+            ServerHttpResult(400, errorJson("MISSING_AUTH")),
+            // 서버가 오류 detail 에 쿠키 값을 되돌려 보내도 메시지에 포함되면 안 된다
+            ServerHttpResult(
+                400,
+                JSONObject().apply {
+                    put("ok", false)
+                    put("error", "INVALID_COOKIES")
+                    put("detail", "bad line SAPISID=$cookieValue token=$token")
+                }.toString()
+            ),
+            ServerHttpResult(500, errorJson("STORE_FAILED", "cookie=$cookieValue")),
+            ServerHttpResult(200, "{garbled $cookieValue"),
+            ServerHttpResult(ioError = true),
+            ServerHttpResult(timedOut = true)
+        )
+        responses.forEach { response ->
+            val result = PrivateResolveClient.uploadCookies(config(), cookiesTxt) { _, _, _, _, _ ->
+                response
+            }
+            val text = result.message + "|" + result.status + "|" + result.toString()
+            secrets.forEach { secret ->
+                assertFalse("leaked $secret in: $text", text.contains(secret))
+            }
+            assertFalse("contains :// in: $text", text.contains("://"))
+        }
+    }
 }

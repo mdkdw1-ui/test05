@@ -26,6 +26,17 @@ fun interface ServerHttpFetcher {
     ): ServerHttpResult
 }
 
+/** POST 요청을 단위 테스트에서 대체할 수 있게 분리한 함수형 인터페이스. */
+fun interface ServerHttpPoster {
+    fun post(
+        url: String,
+        headers: Map<String, String>,
+        body: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int
+    ): ServerHttpResult
+}
+
 /**
  * Stage 0(서버 yt-dlp) 해석 결과.
  * - [Failure.status] 는 진단에 넣어도 안전한 고정 코드만 가집니다(SERVER_401 등).
@@ -56,6 +67,16 @@ data class ServerConnectionTestResult(
 )
 
 /**
+ * 설정 화면 `내 쿠키 서버로 전송` 결과.
+ * [message]·[status] 에는 쿠키 원문·토큰·서버 주소가 절대 들어가지 않습니다.
+ */
+data class CookieUploadResult(
+    val ok: Boolean,
+    val status: String,
+    val message: String
+)
+
+/**
  * myapi `GET /private-resolve?video_id=<11자>&max_height=<높이>` Stage 0 클라이언트.
  *
  * - 요청: `X-API-Key: {token}`, connect 8초 / read 28초
@@ -70,6 +91,8 @@ object PrivateResolveClient {
     const val READ_TIMEOUT_MS = 28_000
     const val TEST_CONNECT_TIMEOUT_MS = 8_000
     const val TEST_READ_TIMEOUT_MS = 8_000
+    const val UPLOAD_CONNECT_TIMEOUT_MS = 8_000
+    const val UPLOAD_READ_TIMEOUT_MS = 15_000
 
     const val STATUS_OK = "SERVER_OK"
     const val STATUS_401 = "SERVER_401"
@@ -77,6 +100,15 @@ object PrivateResolveClient {
     const val STATUS_COOKIE_REQUIRED = "SERVER_COOKIE_REQUIRED"
     const val STATUS_ERROR = "SERVER_ERROR"
     const val STATUS_TIMEOUT = "SERVER_TIMEOUT"
+    const val STATUS_NOT_FOUND = "SERVER_404"
+    const val STATUS_COOKIE_OK = "COOKIE_OK"
+    const val STATUS_COOKIE_MISSING_AUTH = "COOKIE_MISSING_AUTH"
+    const val STATUS_COOKIE_INVALID = "COOKIE_INVALID"
+    const val STATUS_COOKIE_TOO_LARGE = "COOKIE_TOO_LARGE"
+
+    const val HEADER_CONTENT_TYPE = "Content-Type"
+    const val CONTENT_TYPE_JSON_UTF8 = "application/json; charset=utf-8"
+    const val MSG_MISSING_AUTH = "YouTube 로그인 쿠키가 부족합니다. 로그인 후 다시 시도하세요."
 
     const val KIND_MERGED = "merged"
     const val KIND_PROGRESSIVE = "progressive"
@@ -294,6 +326,109 @@ object PrivateResolveClient {
         }
     }
 
+    // ---------------------------------------------------------------- 쿠키 업로드
+
+    /**
+     * WebView 에서 추출한 Netscape `cookies.txt` 텍스트를 서버 `POST /private-cookies` 로 전송합니다
+     * (블로킹 — 백그라운드 스레드에서 호출).
+     *
+     * - 요청: `X-API-Key: {token}`, `Content-Type: application/json; charset=utf-8`,
+     *   본문 `{"cookiesTxt": "..."}`
+     * - 반환 메시지에는 쿠키 원문·토큰·서버 주소가 절대 포함되지 않습니다.
+     */
+    fun uploadCookies(
+        config: ServerResolverConfig,
+        cookiesTxt: String,
+        poster: ServerHttpPoster = UrlConnectionServerPoster
+    ): CookieUploadResult {
+        val base = ServerResolverRules.normalizeBaseUrl(config.baseUrl)
+            ?: return CookieUploadResult(
+                false, "BAD_CONFIG", "서버 주소를 http:// 또는 https://로 입력하세요"
+            )
+        val token = ServerResolverRules.normalizeToken(config.apiToken)
+        if (token.isEmpty()) {
+            return CookieUploadResult(false, "BAD_CONFIG", "API 토큰을 입력하세요")
+        }
+        if (cookiesTxt.isBlank() || !cookiesTxt.startsWith(NetscapeCookieFormatter.HEADER)) {
+            return CookieUploadResult(false, STATUS_COOKIE_MISSING_AUTH, MSG_MISSING_AUTH)
+        }
+        val url = ServerResolverRules.buildCookiesUrl(base)
+            ?: return CookieUploadResult(false, "BAD_CONFIG", "서버 주소를 확인하세요")
+        val headers = mapOf(
+            ServerResolverRules.HEADER_API_KEY to token,
+            HEADER_CONTENT_TYPE to CONTENT_TYPE_JSON_UTF8
+        )
+        val body = try {
+            JSONObject().put("cookiesTxt", cookiesTxt).toString()
+        } catch (_: Exception) {
+            return CookieUploadResult(false, STATUS_COOKIE_INVALID, "쿠키 형식이 올바르지 않습니다")
+        }
+        val result = try {
+            poster.post(url, headers, body, UPLOAD_CONNECT_TIMEOUT_MS, UPLOAD_READ_TIMEOUT_MS)
+        } catch (_: SocketTimeoutException) {
+            return CookieUploadResult(
+                false, STATUS_TIMEOUT, "연결 시간 초과 · 서버가 응답하지 않습니다"
+            )
+        } catch (_: Exception) {
+            return CookieUploadResult(
+                false, STATUS_ERROR, "서버에 연결할 수 없습니다 · 주소를 확인하세요"
+            )
+        }
+        if (result.timedOut) {
+            return CookieUploadResult(
+                false, STATUS_TIMEOUT, "연결 시간 초과 · 서버가 응답하지 않습니다"
+            )
+        }
+        if (result.ioError) {
+            return CookieUploadResult(
+                false, STATUS_ERROR, "서버에 연결할 수 없습니다 · 주소를 확인하세요"
+            )
+        }
+        return interpretCookieUploadResponse(result.statusCode, result.body)
+    }
+
+    /** `POST /private-cookies` HTTP 응답 해석(순수 로직). 메시지에 쿠키·토큰을 넣지 않습니다. */
+    fun interpretCookieUploadResponse(statusCode: Int, body: String?): CookieUploadResult {
+        val err = extractErrorToken(body)
+        if (statusCode == 401 || err == "UNAUTHORIZED") {
+            return CookieUploadResult(false, STATUS_401, "토큰 불일치 (401)")
+        }
+        if (statusCode == 503 || err == "DISABLED") {
+            return CookieUploadResult(false, STATUS_DISABLED, "서버 토큰 미설정 (503)")
+        }
+        if (statusCode == 404) {
+            return CookieUploadResult(false, STATUS_NOT_FOUND, "서버 업데이트 필요 (git pull)")
+        }
+        if (err == "MISSING_AUTH") {
+            return CookieUploadResult(false, STATUS_COOKIE_MISSING_AUTH, MSG_MISSING_AUTH)
+        }
+        if (err == "INVALID_COOKIES") {
+            return CookieUploadResult(false, STATUS_COOKIE_INVALID, "쿠키 형식이 올바르지 않습니다 (400)")
+        }
+        if (statusCode == 413 || err == "TOO_LARGE") {
+            return CookieUploadResult(false, STATUS_COOKIE_TOO_LARGE, "쿠키 파일이 너무 큽니다 (413)")
+        }
+        if (statusCode == 500 || err == "STORE_FAILED") {
+            return CookieUploadResult(false, STATUS_ERROR, "서버에 쿠키를 저장하지 못했습니다 (500)")
+        }
+        if (statusCode == 403) {
+            return CookieUploadResult(false, STATUS_401, "접근이 거부되었습니다 (403)")
+        }
+        if (statusCode in 200..299) {
+            val root = try {
+                JSONObject(body.orEmpty())
+            } catch (_: Exception) {
+                null
+            }
+            if (root != null && root.optBoolean("ok", false)) {
+                val count = root.optInt("cookieCount", 0).coerceAtLeast(0)
+                return CookieUploadResult(true, STATUS_COOKIE_OK, "쿠키 ${count}개 서버 전송 완료!")
+            }
+            return CookieUploadResult(false, STATUS_ERROR, "서버 응답을 확인할 수 없습니다")
+        }
+        return CookieUploadResult(false, STATUS_ERROR, "서버 응답 오류 ($statusCode)")
+    }
+
     private fun safeStreamUrl(raw: String?): String? {
         val url = raw?.trim().orEmpty()
         if (url.isEmpty() || url.length > MAX_STREAM_URL_LEN) return null
@@ -349,7 +484,7 @@ object UrlConnectionServerFetcher : ServerHttpFetcher {
                 instanceFollowRedirects = true
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "test05-android/1.16")
+                setRequestProperty("User-Agent", "test05-android/1.17")
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
             conn = c
@@ -370,6 +505,71 @@ object UrlConnectionServerFetcher : ServerHttpFetcher {
                 ""
             }
             ServerHttpResult(statusCode = code, body = body)
+        } catch (_: SocketTimeoutException) {
+            ServerHttpResult(timedOut = true)
+        } catch (_: IOException) {
+            ServerHttpResult(ioError = true)
+        } catch (_: Exception) {
+            ServerHttpResult(ioError = true)
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+}
+
+/**
+ * `POST /private-cookies` 기본 구현(HttpURLConnection).
+ * 쿠키 본문은 요청 바이트로만 쓰고 로그·예외 메시지에 남기지 않습니다.
+ */
+object UrlConnectionServerPoster : ServerHttpPoster {
+
+    private const val MAX_BODY_CHARS = 64 * 1024
+
+    override fun post(
+        url: String,
+        headers: Map<String, String>,
+        body: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int
+    ): ServerHttpResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            val c = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                instanceFollowRedirects = false
+                doOutput = true
+                useCaches = false
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "test05-android/1.17")
+                setRequestProperty(PrivateResolveClient.HEADER_CONTENT_TYPE, PrivateResolveClient.CONTENT_TYPE_JSON_UTF8)
+                for ((k, v) in headers) setRequestProperty(k, v)
+            }
+            conn = c
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            c.setFixedLengthStreamingMode(bytes.size)
+            c.outputStream.use { it.write(bytes) }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            val responseBody = try {
+                stream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                    val sb = StringBuilder()
+                    val buf = CharArray(2048)
+                    while (sb.length < MAX_BODY_CHARS) {
+                        val n = reader.read(buf, 0, minOf(buf.size, MAX_BODY_CHARS - sb.length))
+                        if (n <= 0) break
+                        sb.append(buf, 0, n)
+                    }
+                    sb.toString()
+                } ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+            ServerHttpResult(statusCode = code, body = responseBody)
         } catch (_: SocketTimeoutException) {
             ServerHttpResult(timedOut = true)
         } catch (_: IOException) {
