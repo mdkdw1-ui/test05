@@ -31,6 +31,7 @@ import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
 import com.google.android.material.snackbar.Snackbar
+import org.json.JSONArray
 
 class MainActivity : AppCompatActivity() {
 
@@ -84,6 +85,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val collectLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val json = result.data?.getStringExtra(YouTubeWebActivity.EXTRA_COLLECTED_JSON)
+            if (!json.isNullOrBlank()) showCollectedVideos(json)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -120,10 +130,14 @@ class MainActivity : AppCompatActivity() {
         recycler.adapter = adapter
 
         findViewById<Button>(R.id.btnYouTubeLogin).setOnClickListener {
-            openYouTubeWeb(YouTubeWebActivity.LOGIN_URL, "유튜브 로그인")
+            // 로그인하면 내 동영상 목록을 자동으로 가져와 추가 선택창을 띄웁니다.
+            openCollectMyVideos(YouTubeWebActivity.LOGIN_URL, "유튜브 로그인")
         }
         findViewById<Button>(R.id.btnMyVideos).setOnClickListener {
-            openYouTubeWeb(YouTubeWebActivity.MY_VIDEOS_URL, "내 비공개 영상")
+            openCollectMyVideos(YouTubeWebActivity.MY_VIDEOS_URL, "내 동영상 목록")
+        }
+        findViewById<Button>(R.id.btnCheckUpdate).setOnClickListener {
+            UpdateChecker.check(this, manual = true)
         }
         findViewById<Chip>(R.id.chipPrivateOnly).setOnCheckedChangeListener { _, checked ->
             privateOnly = checked
@@ -165,6 +179,8 @@ class MainActivity : AppCompatActivity() {
         updateSortLabel()
         refreshAll()
         handleSharedIntent(intent)
+        // 자동 업데이트: 켤 때 새 버전이 있는지 확인해 알려줍니다.
+        UpdateChecker.check(this, manual = false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -483,6 +499,87 @@ class MainActivity : AppCompatActivity() {
         } else {
             openVideoExternal(video)
         }
+    }
+
+    private fun openCollectMyVideos(url: String, title: String) {
+        collectLauncher.launch(
+            Intent(this, YouTubeWebActivity::class.java)
+                .putExtra(YouTubeWebActivity.EXTRA_URL, url)
+                .putExtra(YouTubeWebActivity.EXTRA_TITLE, title)
+                .putExtra(YouTubeWebActivity.EXTRA_COLLECT, true)
+        )
+    }
+
+    /** 로그인 후 자동으로 가져온 내 동영상 목록을 보여주고 골라서 추가합니다. */
+    private fun showCollectedVideos(json: String) {
+        data class Collected(val videoId: String, val title: String, val visibility: String, val isPrivate: Boolean)
+        val collected = mutableListOf<Collected>()
+        try {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val videoId = obj.optString("videoId")
+                if (videoId.length != 11) continue
+                if (collected.any { it.videoId == videoId }) continue
+                collected.add(
+                    Collected(
+                        videoId = videoId,
+                        title = obj.optString("title").ifBlank { "여행 동영상 $videoId" },
+                        visibility = obj.optString("visibility"),
+                        isPrivate = obj.optBoolean("isPrivate", false)
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+        if (collected.isEmpty()) {
+            toast("가져온 동영상이 없습니다")
+            return
+        }
+        val existingIds = videos.map { it.videoId }.toSet()
+        val labels = collected.map { item ->
+            val mark = when {
+                item.videoId in existingIds -> " · 이미 추가됨"
+                item.isPrivate -> " · 🔒 비공개"
+                item.visibility.isNotBlank() -> " · ${item.visibility}"
+                else -> ""
+            }
+            item.title + mark
+        }.toTypedArray()
+        val checked = BooleanArray(collected.size) { collected[it].videoId !in existingIds }
+        val folderName = currentFolder()?.name ?: "내 유튜브 영상"
+        AlertDialog.Builder(this)
+            .setTitle("내 동영상 ${collected.size}개 · 추가할 영상 선택")
+            .setMessage("로그인한 계정의 동영상 목록입니다. 선택한 영상을 '$folderName' 폴더에 추가합니다.")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
+            .setPositiveButton("선택한 영상 추가") { _, _ ->
+                var folder = currentFolder()
+                if (folder == null) {
+                    folder = TripFolder(name = "내 유튜브 영상")
+                    folders.add(folder)
+                    selectedFolderId = folder.id
+                }
+                var added = 0
+                collected.forEachIndexed { index, item ->
+                    if (!checked[index]) return@forEachIndexed
+                    if (videos.any { it.videoId == item.videoId && it.folderId == folder.id }) return@forEachIndexed
+                    videos.add(
+                        TravelVideo(
+                            folderId = folder.id,
+                            url = YouTubeUtils.watchUrl(item.videoId, ""),
+                            videoId = item.videoId,
+                            title = item.title,
+                            isPrivate = item.isPrivate
+                        )
+                    )
+                    added++
+                }
+                save()
+                refreshAll()
+                toast(if (added > 0) "동영상 ${added}개를 추가했습니다" else "추가한 동영상이 없습니다")
+            }
+            .setNegativeButton("취소", null)
+            .show()
     }
 
     private fun openVideoInApp(video: TravelVideo) {

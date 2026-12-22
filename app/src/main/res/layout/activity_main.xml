@@ -65,9 +65,18 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:strokeColor="#FFFFFF"
-                        android:text="내 비공개 영상"
+                        android:text="내 동영상 목록"
                         android:textColor="#FFFFFF" />
                 </LinearLayout>
+                <Button
+                    android:id="@+id/btnCheckUpdate"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    app:strokeColor="#FFFFFF"
+                    android:text="⬆ 업데이트 확인 · 자동 업데이트 설명"
+                    android:textColor="#FFFFFF" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

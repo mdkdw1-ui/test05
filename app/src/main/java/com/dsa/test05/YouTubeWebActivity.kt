@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.view.WindowManager
 import android.webkit.CookieManager
@@ -20,6 +22,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONArray
+import org.json.JSONTokener
 
 /**
  * 앱 안에서 유튜브에 로그인해 내 비공개 영상을 보는 화면입니다.
@@ -32,6 +36,11 @@ class YouTubeWebActivity : AppCompatActivity() {
     private lateinit var progress: ProgressBar
     private lateinit var titleText: TextView
     private var currentUrl: String = HOME_URL
+    private var collectMode: Boolean = false
+    private var collectStarted: Boolean = false
+    private var collectAttempts: Int = 0
+    private var collectFallback: Boolean = false
+    private val handler = Handler(Looper.getMainLooper())
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,6 +63,7 @@ class YouTubeWebActivity : AppCompatActivity() {
         val startTitle = intent.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: "유튜브"
         titleText.text = startTitle
         currentUrl = startUrl
+        collectMode = intent.getBooleanExtra(EXTRA_COLLECT, false)
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -95,7 +105,8 @@ class YouTubeWebActivity : AppCompatActivity() {
                 currentUrl = url
                 CookieManager.getInstance().flush()
                 val pageTitle = view.title
-                if (!pageTitle.isNullOrBlank()) titleText.text = pageTitle
+                if (!pageTitle.isNullOrBlank() && !collectStarted) titleText.text = pageTitle
+                if (collectMode) onCollectPageFinished(url)
             }
         }
         webView.webChromeClient = object : WebChromeClient() {
@@ -107,8 +118,15 @@ class YouTubeWebActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnWebBack).setOnClickListener { finish() }
         findViewById<Button>(R.id.btnWebMyVideos).setOnClickListener {
-            titleText.text = "내 동영상"
-            webView.loadUrl(MY_VIDEOS_URL)
+            if (collectMode) {
+                collectStarted = false
+                collectAttempts = 0
+                collectFallback = false
+                startCollect()
+            } else {
+                titleText.text = "내 동영상"
+                webView.loadUrl(MY_VIDEOS_URL)
+            }
         }
         findViewById<Button>(R.id.btnWebLogin).setOnClickListener {
             titleText.text = "유튜브 로그인"
@@ -126,6 +144,132 @@ class YouTubeWebActivity : AppCompatActivity() {
             webView.loadUrl(startUrl)
         } else {
             webView.restoreState(savedInstanceState)
+        }
+    }
+
+
+    /**
+     * 로그인하면 추가할 동영상 목록이 자동으로 뜨게 합니다.
+     * 로그인 완료(유튜브 도메인 도달)를 감지하면 유튜브 스튜디오의
+     * 내 동영상 목록(비공개·일부공개 포함)으로 이동해 목록을 읽어
+     * 메인 화면의 선택창으로 돌려줍니다.
+     */
+    private fun onCollectPageFinished(url: String) {
+        if (!collectStarted) {
+            // 아직 구글 로그인 화면이면 기다립니다. 유튜브에 닿으면 로그인 완료로 봅니다.
+            if (url.contains("accounts.google.com")) return
+            if (url.contains("youtube.com")) startCollect()
+            return
+        }
+        when {
+            url.contains("studio.youtube.com/channel/") && !url.contains("/videos") -> {
+                val channelId = Regex("/channel/(UC[A-Za-z0-9_-]+)").find(url)?.groupValues?.get(1)
+                if (channelId != null) {
+                    webView.loadUrl("https://studio.youtube.com/channel/$channelId/videos/upload")
+                }
+            }
+            url.contains("studio.youtube.com") && url.contains("/videos") -> {
+                handler.postDelayed({ scrapeStudio() }, 2500)
+            }
+            collectFallback && url.contains("youtube.com/feed/you") -> {
+                handler.postDelayed({ scrapeFeedYou() }, 2000)
+            }
+        }
+    }
+
+    private fun startCollect() {
+        if (collectStarted) return
+        collectStarted = true
+        collectAttempts = 0
+        titleText.text = "내 동영상 목록 가져오는 중…"
+        Toast.makeText(this, "로그인 확인 · 내 동영상 목록을 가져옵니다", Toast.LENGTH_SHORT).show()
+        webView.loadUrl(STUDIO_URL)
+    }
+
+    private fun scrapeStudio() {
+        if (isFinishing || isDestroyed) return
+        val js = """
+            (function(){
+              var out=[]; var seen={};
+              var anchors=document.querySelectorAll('a[href*="/video/"]');
+              anchors.forEach(function(a){
+                var m=a.href.match(/\/video\/([A-Za-z0-9_-]{11})/);
+                if(!m || seen[m[1]]) return;
+                var row=a.closest('ytcp-video-row')||a.closest('tr')||a.closest('[role="row"]')||a.parentElement;
+                var text=row?row.innerText:'';
+                var titleEl=row?row.querySelector('#video-title,.video-title,ytcp-video-title'):null;
+                var title=titleEl?titleEl.innerText.trim():'';
+                if(!title){
+                  var lines=text.split('\n').map(function(x){return x.trim();}).filter(function(x){return x.length>1;});
+                  title=lines.length?lines[0]:'';
+                }
+                var visibility='';
+                if(/비공개|Private/.test(text)) visibility='비공개';
+                else if(/일부공개|Unlisted/.test(text)) visibility='일부공개';
+                else if(/공개|Public/.test(text)) visibility='공개';
+                seen[m[1]]=1;
+                out.push({videoId:m[1],title:title,visibility:visibility,isPrivate:visibility==='비공개'});
+              });
+              return JSON.stringify(out);
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { raw -> handleScrapeResult(raw, studio = true) }
+    }
+
+    private fun scrapeFeedYou() {
+        if (isFinishing || isDestroyed) return
+        val js = """
+            (function(){
+              var out=[]; var seen={};
+              var anchors=document.querySelectorAll('a[href*="/watch?v="],a[href*="/shorts/"]');
+              anchors.forEach(function(a){
+                var m=a.href.match(/(?:watch\?v=|shorts\/)([A-Za-z0-9_-]{11})/);
+                if(!m || seen[m[1]]) return;
+                var title=(a.getAttribute('aria-label')||a.innerText||'').trim().split('\n')[0];
+                seen[m[1]]=1;
+                out.push({videoId:m[1],title:title,visibility:'',isPrivate:false});
+              });
+              return JSON.stringify(out.slice(0,100));
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { raw -> handleScrapeResult(raw, studio = false) }
+    }
+
+    private fun handleScrapeResult(raw: String?, studio: Boolean) {
+        var json = "[]"
+        try {
+            val value = JSONTokener(raw ?: "null").nextValue()
+            if (value is String) json = value
+        } catch (_: Exception) {
+        }
+        val count = try { JSONArray(json).length() } catch (_: Exception) { 0 }
+        if (count > 0) {
+            setResult(RESULT_OK, Intent().putExtra(EXTRA_COLLECTED_JSON, json))
+            Toast.makeText(this, "동영상 ${count}개를 찾았습니다", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        collectAttempts++
+        if (studio && collectAttempts < 4) {
+            webView.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight)", null)
+            handler.postDelayed({ scrapeStudio() }, 2000)
+        } else if (studio && !collectFallback) {
+            // 스튜디오에서 못 읽으면 내 동영상 피드에서라도 목록을 가져옵니다.
+            collectFallback = true
+            collectAttempts = 0
+            webView.loadUrl(MY_VIDEOS_URL)
+        } else if (!studio && collectAttempts < 3) {
+            webView.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight)", null)
+            handler.postDelayed({ scrapeFeedYou() }, 2000)
+        } else {
+            collectStarted = false
+            collectFallback = false
+            titleText.text = "내 동영상"
+            Toast.makeText(
+                this,
+                "동영상 목록을 찾지 못했습니다. 로그인 상태를 확인하고 '내 동영상' 버튼을 다시 눌러 주세요",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -162,6 +306,7 @@ class YouTubeWebActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         webView.destroy()
         super.onDestroy()
     }
@@ -169,6 +314,9 @@ class YouTubeWebActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_URL = "extra_url"
         const val EXTRA_TITLE = "extra_title"
+        const val EXTRA_COLLECT = "extra_collect"
+        const val EXTRA_COLLECTED_JSON = "extra_collected_json"
+        const val STUDIO_URL = "https://studio.youtube.com/"
         const val HOME_URL = "https://m.youtube.com/"
         const val MY_VIDEOS_URL = "https://m.youtube.com/feed/you"
         const val LOGIN_URL =
