@@ -139,6 +139,10 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var awaitingExtraction = false
     private var pendingStartMs = 0L
 
+    // Stage 0(서버 yt-dlp /private-resolve) 상태
+    private var awaitingStage0 = false
+    private var stage0Token = 0
+
     private var currentSpeed = 1.0f
     private var controlsVisible = true
     private var firstReadyForLoad = false
@@ -648,7 +652,99 @@ class VideoPlayerActivity : AppCompatActivity() {
             triggerFallback(FallbackTrigger.NO_STREAM)
             return
         }
-        startExtraction(0)
+        val serverConfig = ServerResolverStore(this).load()
+        if (ServerResolverRules.isActive(serverConfig)) {
+            // Stage 0: 서버(yt-dlp)가 비공개 영상도 HD/4K 로 즉시 해석합니다.
+            loadingText.text = "서버 고화질 준비 중…"
+            startStage0(
+                config = serverConfig,
+                videoId = currentVideoId,
+                maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
+                keepPos = pendingStartMs,
+                restorePlay = true,
+                qualitySwitch = false
+            )
+        } else {
+            // 미설정/사용 안 함도 안전 코드만 남기고 기존 Stage 1 로 이어갑니다.
+            diagnostics = diagnostics.copy(stage = "0", status = PrivateResolveClient.STATUS_DISABLED)
+            startExtraction(0)
+        }
+    }
+
+    // ---------------------------------------------------------------- Stage 0 (서버 yt-dlp)
+
+    /**
+     * 서버 yt-dlp(/private-resolve) Stage 0 — Stage 1(WebView)보다 먼저 호출합니다.
+     * 성공하면 ExoPlayer 로 즉시 재생, 실패하면 기존 Stage 1 → Stage 2 → 웹 폴백으로 이어갑니다.
+     * 서버 주소·토큰·스트림 URL 은 진단/토스트/로그에 절대 남기지 않습니다.
+     */
+    private fun startStage0(
+        config: ServerResolverConfig,
+        videoId: String,
+        maxHeight: Int,
+        keepPos: Long,
+        restorePlay: Boolean,
+        qualitySwitch: Boolean
+    ) {
+        if (destroyed) return
+        stage0Token++
+        val token = stage0Token
+        awaitingStage0 = true
+        diagnostics = diagnostics.copy(stage = "0", status = "", error = "")
+        Thread({
+            val outcome = PrivateResolveClient.resolve(config, videoId, maxHeight)
+            handler.post {
+                if (destroyed || token != stage0Token || !awaitingStage0) return@post
+                awaitingStage0 = false
+                onStage0Result(outcome, qualitySwitch, keepPos, restorePlay)
+            }
+        }, "stage0-resolve").start()
+    }
+
+    private fun onStage0Result(
+        outcome: ServerResolveOutcome,
+        qualitySwitch: Boolean,
+        keepPos: Long,
+        restorePlay: Boolean
+    ) {
+        if (destroyed) return
+        when (outcome) {
+            is ServerResolveOutcome.Success -> {
+                val selection = outcome.selection
+                diagnostics = diagnostics.copy(
+                    stage = "0",
+                    status = PrivateResolveClient.STATUS_OK,
+                    error = "",
+                    maxAvailHeight = outcome.qualities.maxOfOrNull { it.height } ?: outcome.height
+                )
+                if (qualitySwitch) {
+                    applySelection(selection, keepPos, announceResume = false)
+                    player?.playWhenReady = restorePlay
+                    toast("화질 변경 · ${selection.qualityLabel} (서버 yt-dlp)")
+                } else {
+                    applySelection(selection, keepPos, announceResume = true)
+                }
+            }
+            is ServerResolveOutcome.Failure -> {
+                diagnostics = diagnostics.copy(
+                    stage = "0",
+                    status = outcome.status,
+                    error = CapturedStreamRules.sanitizeToken(outcome.serverError, 24)
+                )
+                if (qualitySwitch) {
+                    // 재생 중이던 화면은 그대로 두고 안내만 합니다.
+                    toast("선택한 화질은 서버에서 받을 수 없습니다")
+                } else {
+                    // 절대 멈추지 않고 기존 Stage 1(WebView 추출)로 이어갑니다.
+                    startExtraction(0)
+                }
+            }
+        }
+    }
+
+    private fun cancelStage0() {
+        awaitingStage0 = false
+        stage0Token++
     }
 
     private fun startExtraction(attempt: Int) {
@@ -693,6 +789,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private fun cancelExtraction() {
         awaitingExtraction = false
         extractToken++
+        cancelStage0()
         synchronized(captureLock) {
             stage2Armed = false
             stage2Active = false
@@ -1078,10 +1175,10 @@ class VideoPlayerActivity : AppCompatActivity() {
         } catch (_: Exception) {
             ""
         }
-        val captured = if (selection.source == StreamSource.CAPTURED) {
-            synchronized(captureLock) { HashMap(capturedHeaders) }
-        } else {
-            emptyMap()
+        val captured = when (selection.source) {
+            StreamSource.CAPTURED -> synchronized(captureLock) { HashMap(capturedHeaders) }
+            StreamSource.SERVER -> selection.httpHeaders
+            StreamSource.DIRECT -> emptyMap()
         }
         val headers = LinkedHashMap<String, String>()
         headers["Referer"] = captured["Referer"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com/"
@@ -1125,7 +1222,7 @@ class VideoPlayerActivity : AppCompatActivity() {
             exo.setMediaSource(source)
             exo.playbackParameters = PlaybackParameters(currentSpeed)
             exo.prepare()
-            val sourceLabel = if (selection.source == StreamSource.CAPTURED) "HD가로채기" else "직접"
+            val sourceLabel = sourceLabelFor(selection.source)
             if (startAtMs > 0L) {
                 exo.seekTo(startAtMs)
                 if (announceResume) {
@@ -1236,6 +1333,32 @@ class VideoPlayerActivity : AppCompatActivity() {
                 options.getOrNull(item.itemId - QUALITY_OPTION_BASE)?.height
             }
             preferHeight = chosenHeight
+            if (selectionNow.source == StreamSource.SERVER) {
+                // 서버(Stage 0) 해석: 다른 해상도를 고르면 max_height={선택}으로 재호출합니다.
+                val cfg = ServerResolverStore(this).load()
+                if (!ServerResolverRules.isActive(cfg)) {
+                    toast("서버 설정이 꺼져 있어 화질을 바꿀 수 없습니다")
+                } else {
+                    val keepPos = try {
+                        player?.currentPosition ?: 0L
+                    } catch (_: Exception) {
+                        0L
+                    }
+                    val wasPlaying = player?.playWhenReady ?: true
+                    val maxHeight = chosenHeight ?: ServerResolverRules.DEFAULT_MAX_HEIGHT
+                    toast(if (chosenHeight == null) "자동 화질 불러오는 중…" else "${chosenHeight}p 화질 불러오는 중…")
+                    startStage0(
+                        config = cfg,
+                        videoId = currentVideoId,
+                        maxHeight = maxHeight,
+                        keepPos = keepPos,
+                        restorePlay = wasPlaying,
+                        qualitySwitch = true
+                    )
+                }
+                showControls(autoHide = selectionNow.source == StreamSource.SERVER)
+                return@setOnMenuItemClickListener true
+            }
             val keepPos = try {
                 player?.currentPosition ?: 0L
             } catch (_: Exception) {
@@ -1259,10 +1382,16 @@ class VideoPlayerActivity : AppCompatActivity() {
         menu.show()
     }
 
+    private fun sourceLabelFor(source: StreamSource): String = when (source) {
+        StreamSource.CAPTURED -> "HD가로채기"
+        StreamSource.SERVER -> "서버 yt-dlp"
+        StreamSource.DIRECT -> "직접"
+    }
+
     private fun updateQualityChip(selection: StreamSelection) {
         val label = selection.qualityLabel.ifBlank { "자동" }
         btnQuality.text = label
-        val sourceLabel = if (selection.source == StreamSource.CAPTURED) "HD가로채기" else "직접"
+        val sourceLabel = sourceLabelFor(selection.source)
         lastSourceText = "ExoPlayer · $label ($sourceLabel)"
         btnQuality.contentDescription = "화질 선택 · $lastSourceText"
     }

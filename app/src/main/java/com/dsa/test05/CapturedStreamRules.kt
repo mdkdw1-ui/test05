@@ -8,7 +8,7 @@ import java.net.URLDecoder
 import java.util.Locale
 
 /** 스트림 출처: Stage 1 평문 URL 직접 재생 vs Stage 2 가로채기(HD). */
-enum class StreamSource { DIRECT, CAPTURED }
+enum class StreamSource { DIRECT, CAPTURED, SERVER }
 
 /** Stage 1 의 streamingData 에서 뽑은 itag 메타데이터(Stage 2 후보 교차 매칭용). */
 data class StreamMeta(

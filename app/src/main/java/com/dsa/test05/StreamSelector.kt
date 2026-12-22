@@ -54,6 +54,8 @@ sealed class StreamSelection {
     abstract val autoHeight: Int
     abstract val autoLabel: String
     abstract val source: StreamSource
+    /** 서버(Stage 0) 해석 시 받은 재생 헤더(안전 필터된 User-Agent/Referer/Origin만). */
+    abstract val httpHeaders: Map<String, String>
 
     /** 분리된 비디오 + 오디오 스트림을 MergingMediaSource 로 합쳐 재생. */
     data class Merged(
@@ -66,7 +68,8 @@ sealed class StreamSelection {
         override val qualities: List<QualityOption>,
         override val autoHeight: Int,
         override val autoLabel: String,
-        override val source: StreamSource = StreamSource.DIRECT
+        override val source: StreamSource = StreamSource.DIRECT,
+        override val httpHeaders: Map<String, String> = emptyMap()
     ) : StreamSelection() {
         val kind: StreamKind get() = StreamKind.MERGED
     }
@@ -80,7 +83,8 @@ sealed class StreamSelection {
         override val qualities: List<QualityOption>,
         override val autoHeight: Int,
         override val autoLabel: String,
-        override val source: StreamSource = StreamSource.DIRECT
+        override val source: StreamSource = StreamSource.DIRECT,
+        override val httpHeaders: Map<String, String> = emptyMap()
     ) : StreamSelection() {
         val kind: StreamKind get() = StreamKind.PROGRESSIVE
     }
@@ -96,6 +100,7 @@ sealed class StreamSelection {
         override val autoHeight: Int get() = 0
         override val autoLabel: String get() = ""
         override val source: StreamSource get() = StreamSource.DIRECT
+        override val httpHeaders: Map<String, String> get() = emptyMap()
     }
 }
 

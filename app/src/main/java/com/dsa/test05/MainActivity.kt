@@ -45,9 +45,11 @@ import com.google.android.material.checkbox.MaterialCheckBox
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import org.json.JSONArray
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -247,6 +249,9 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<MaterialButton>(R.id.btnCheckUpdate).setOnClickListener {
             UpdateChecker.check(this, manual = true)
+        }
+        findViewById<MaterialButton>(R.id.btnServerSettings).setOnClickListener {
+            showServerSettingsDialog()
         }
         findViewById<MaterialButton>(R.id.btnAddFolder).setOnClickListener { showFolderDialog(null) }
         findViewById<ImageButton>(R.id.btnEditFolder).setOnClickListener {
@@ -1678,6 +1683,116 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("취소", null)
             .show()
+    }
+
+    // ---------------------------------------------------------------- 서버(yt-dlp) 설정
+
+    /**
+     * 서버(yt-dlp) Stage 0 설정 대화상자.
+     * 서버 주소·API 토큰은 오직 이 화면에서 입력해 폰 내부 SharedPreferences(server_prefs)에만
+     * 저장하며, 백업 JSON·로그·진단·토스트에는 절대 넣지 않습니다.
+     */
+    private fun showServerSettingsDialog() {
+        val store = ServerResolverStore(this)
+        val current = store.load()
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_server_settings, null)
+        val switchEnabled = view.findViewById<MaterialSwitch>(R.id.switchServerEnabled)
+        val urlLayout = view.findViewById<TextInputLayout>(R.id.serverUrlLayout)
+        val tokenLayout = view.findViewById<TextInputLayout>(R.id.serverTokenLayout)
+        val editUrl = view.findViewById<TextInputEditText>(R.id.editServerUrl)
+        val editToken = view.findViewById<TextInputEditText>(R.id.editServerToken)
+        val testResult = view.findViewById<TextView>(R.id.serverTestResult)
+        val btnTest = view.findViewById<MaterialButton>(R.id.btnServerTest)
+
+        switchEnabled.isChecked = current.enabled
+        editUrl.setText(current.baseUrl)
+        editToken.setText(current.apiToken)
+
+        fun bothFieldsReady(): Boolean =
+            ServerResolverRules.normalizeBaseUrl(editUrl.text?.toString()) != null &&
+                ServerResolverRules.normalizeToken(editToken.text?.toString()).isNotEmpty()
+
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                urlLayout.error = null
+                tokenLayout.error = null
+                testResult.text = ""
+                // URL+토큰이 둘 다 입력되면 자동 활성
+                if (bothFieldsReady() && !switchEnabled.isChecked) {
+                    switchEnabled.isChecked = true
+                }
+            }
+        }
+        editUrl.addTextChangedListener(watcher)
+        editToken.addTextChangedListener(watcher)
+
+        btnTest.setOnClickListener {
+            val base = ServerResolverRules.normalizeBaseUrl(editUrl.text?.toString())
+            val token = ServerResolverRules.normalizeToken(editToken.text?.toString())
+            if (base == null) {
+                testResult.text = "서버 주소를 http:// 또는 https://로 입력하세요"
+                return@setOnClickListener
+            }
+            if (token.isEmpty()) {
+                testResult.text = "API 토큰을 입력하세요"
+                return@setOnClickListener
+            }
+            btnTest.isEnabled = false
+            btnTest.text = "확인 중…"
+            testResult.text = "서버 연결을 확인하는 중…"
+            val cfg = ServerResolverConfig(enabled = true, baseUrl = base, apiToken = token)
+            Thread({
+                val result = PrivateResolveClient.testConnection(cfg)
+                uiHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    btnTest.isEnabled = true
+                    btnTest.text = "연결 테스트"
+                    testResult.text = result.message
+                    testResult.setTextColor(
+                        ContextCompat.getColor(this, if (result.ok) R.color.brand_teal else R.color.brand_private)
+                    )
+                }
+            }, "stage0-test").start()
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("서버(yt-dlp) 설정")
+            .setView(view)
+            .setPositiveButton("저장", null)
+            .setNegativeButton("취소", null)
+            .setNeutralButton("지우기", null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val rawUrl = editUrl.text?.toString().orEmpty().trim()
+            val token = ServerResolverRules.normalizeToken(editToken.text?.toString())
+            val enabled = switchEnabled.isChecked
+            if (rawUrl.isEmpty() && token.isEmpty()) {
+                store.save(ServerResolverConfig(enabled = false, baseUrl = "", apiToken = ""))
+                toast("서버 설정을 비웠습니다")
+                dialog.dismiss()
+                return@setOnClickListener
+            }
+            val base = ServerResolverRules.normalizeBaseUrl(rawUrl)
+            if (base == null) {
+                urlLayout.error = "http:// 또는 https:// 주소를 입력하세요"
+                return@setOnClickListener
+            }
+            if (enabled && token.isEmpty()) {
+                tokenLayout.error = "API 토큰을 입력하세요"
+                return@setOnClickListener
+            }
+            store.save(ServerResolverConfig(enabled = enabled, baseUrl = base, apiToken = token))
+            toast(if (enabled) "서버 설정을 저장했습니다" else "서버 설정을 저장했습니다 (사용 안 함)")
+            dialog.dismiss()
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            store.clear()
+            toast("서버 설정을 지웠습니다")
+            dialog.dismiss()
+        }
     }
 
     // ---------------------------------------------------------------- 백업
