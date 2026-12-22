@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -19,6 +20,8 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -112,6 +115,15 @@ class VideoPlayerActivity : AppCompatActivity() {
     private val capturedHeaders = LinkedHashMap<String, String>()
     private var diagnostics = PlaybackDiagnostics()
     private val captureCounter = AtomicInteger(0)
+    private val webCaptureCounter = AtomicInteger(0)
+    private val swCaptureCounter = AtomicInteger(0)
+    private val perfCaptureCounter = AtomicInteger(0)
+    /** performance resource 경로로 이미 등록한 정규화 URL(중복 집계 방지, 메모리 내부만). */
+    private val perfSeenUrls = HashSet<String>()
+    private var resourceEntryCount = 0
+    private var playerHostToken = "none"
+    private var swSupported = false
+    private var swClientRegistered = false
     private var lastSourceText = ""
     private var playerErrorRetried = false
 
@@ -492,7 +504,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                 try {
                     val url = request.url?.toString()
                     if (!url.isNullOrBlank() && CapturedStreamRules.isVideoplaybackUrl(url)) {
-                        onMediaRequest(url, request.requestHeaders)
+                        onMediaRequest(url, request.requestHeaders, CaptureOrigin.WEB)
                     }
                 } catch (_: Exception) {
                 }
@@ -544,6 +556,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         // z-order 에 둡니다. loadingOverlay 가 앞을 덮어 사용자는 검은 로딩 화면만 봅니다.
         playerRoot.addView(wv, 0, lp)
         extractWebView = wv
+        registerServiceWorkerCapture()
     }
 
     /** watch 페이지 호스트 토큰(www / m / other)만 진단에 기록합니다(URL·쿼리 없음). */
@@ -609,7 +622,13 @@ class VideoPlayerActivity : AppCompatActivity() {
         lastSourceText = ""
         resetStage2State()
         captureCounter.set(0)
-        diagnostics = PlaybackDiagnostics(id = currentVideoId)
+        webCaptureCounter.set(0)
+        swCaptureCounter.set(0)
+        perfCaptureCounter.set(0)
+        perfSeenUrls.clear()
+        resourceEntryCount = 0
+        playerHostToken = "none"
+        diagnostics = PlaybackDiagnostics(id = currentVideoId, swSupported = swSupported)
         pendingStartMs = resumePositionFor(currentVideoId)
         if (pendingStartMs > 0L) {
             toast("이어보기 ${formatDuration(pendingStartMs)}부터 재생합니다")
@@ -701,6 +720,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         try {
             wv.evaluateJavascript(MUTE_JS, null)
             refreshVideoPlayState()
+            collectPerfResources()
             wv.evaluateJavascript(EXTRACT_JS) { raw ->
                 if (destroyed || token != extractToken || !awaitingExtraction) return@evaluateJavascript
                 val json = unwrapJsString(raw)
@@ -809,10 +829,99 @@ class VideoPlayerActivity : AppCompatActivity() {
         val sabrSeen: Boolean
     )
 
+    /** videoplayback 요청을 잡은 경로. */
+    private enum class CaptureOrigin { WEB, SW, PERF }
+
+    /**
+     * Service Worker 요청(googlevideo videoplayback)도 가로채 기록합니다(API 24+).
+     * 원래 요청은 null 로 통과시켜 YouTube 재생을 유지합니다.
+     */
+    private fun registerServiceWorkerCapture() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            swSupported = false
+            return
+        }
+        try {
+            val controller = ServiceWorkerController.getInstance()
+            controller.setServiceWorkerClient(object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                    try {
+                        val url = request.url?.toString()
+                        if (!url.isNullOrBlank() && CapturedStreamRules.isVideoplaybackUrl(url)) {
+                            onMediaRequest(url, request.requestHeaders, CaptureOrigin.SW)
+                        }
+                    } catch (_: Exception) {
+                    }
+                    return null
+                }
+            })
+            swClientRegistered = true
+            swSupported = true
+        } catch (_: Exception) {
+            swClientRegistered = false
+            swSupported = false
+        }
+    }
+
+    /** onDestroy 에서 ServiceWorkerClient 를 해제해 Activity 메모리 누수를 막습니다. */
+    private fun unregisterServiceWorkerCapture() {
+        if (!swClientRegistered) return
+        swClientRegistered = false
+        try {
+            ServiceWorkerController.getInstance().setServiceWorkerClient(null)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 페이지의 performance resource 항목에서 googlevideo videoplayback URL 을 수집합니다(내부 전달 전용). */
+    private fun collectPerfResources() {
+        if (destroyed) return
+        val wv = extractWebView ?: return
+        try {
+            wv.evaluateJavascript(PERF_CAPTURE_JS) { raw ->
+                if (destroyed) return@evaluateJavascript
+                if (!awaitingExtraction && !stage2Active) return@evaluateJavascript
+                val parsed = CapturedStreamRules.parsePerformanceResources(unwrapJsString(raw))
+                onPerfResources(parsed)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    /** performance 경로 결과를 진단 카운터에 반영하고 새 URL 만 버퍼로 넘깁니다(메인 스레드). */
+    private fun onPerfResources(result: PerfResourceParseResult) {
+        if (destroyed) return
+        resourceEntryCount = result.resourceEntryCount
+        playerHostToken = CapturedStreamRules.normalizePlayerHost(result.playerHost)
+        for (url in result.videoplaybackUrls) {
+            if (!perfSeenUrls.add(url)) continue
+            onMediaRequest(url, null, CaptureOrigin.PERF)
+        }
+        syncCaptureDiagnostics()
+    }
+
+    /** 진단 스냅샷에 3중 캡처 카운터와 상태를 반영합니다(메인 스레드에서만 호출). */
+    private fun syncCaptureDiagnostics() {
+        diagnostics = diagnostics.copy(
+            captureCount = captureCounter.get(),
+            webCaptureCount = webCaptureCounter.get(),
+            swCaptureCount = swCaptureCounter.get(),
+            perfCaptureCount = perfCaptureCounter.get(),
+            swSupported = swSupported,
+            resEntryCount = resourceEntryCount,
+            playerHost = playerHostToken
+        )
+    }
+
     /** WebView 네트워크 스레드에서 호출됩니다. videoplayback 요청 URL·헤더를 기록만 합니다. */
-    private fun onMediaRequest(url: String, requestHeaders: Map<String, String>?) {
+    private fun onMediaRequest(url: String, requestHeaders: Map<String, String>?, origin: CaptureOrigin) {
         if (destroyed) return
         captureCounter.incrementAndGet()
+        when (origin) {
+            CaptureOrigin.WEB -> webCaptureCounter.incrementAndGet()
+            CaptureOrigin.SW -> swCaptureCounter.incrementAndGet()
+            CaptureOrigin.PERF -> perfCaptureCounter.incrementAndGet()
+        }
         val filtered = CapturedStreamRules.filterPlaybackHeaders(requestHeaders)
         synchronized(captureLock) {
             if (stage2Active) {
@@ -887,6 +996,7 @@ class VideoPlayerActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
             refreshVideoPlayState()
+            collectPerfResources()
             val now = SystemClock.elapsedRealtime()
             val tick: CaptureTick? = synchronized(captureLock) { stage2Buffer?.tick(now) }
             if (tick == null) return@postDelayed
@@ -922,9 +1032,9 @@ class VideoPlayerActivity : AppCompatActivity() {
             stage = "2",
             status = finalStatus,
             capturedItags = snap.itags,
-            sabrSeen = snap.sabrSeen,
-            captureCount = captureCounter.get()
+            sabrSeen = snap.sabrSeen
         )
+        syncCaptureDiagnostics()
         if (chosen == null) {
             stopExtractorPage()
             triggerFallback(
@@ -938,7 +1048,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     }
 
     private fun showDiagnosticsDialog() {
-        diagnostics = diagnostics.copy(captureCount = captureCounter.get())
+        syncCaptureDiagnostics()
         val log = diagnostics.toShortLog().ifBlank { "진단 정보가 없습니다" }
         AlertDialog.Builder(this)
             .setTitle("재생 진단")
@@ -1261,7 +1371,7 @@ class VideoPlayerActivity : AppCompatActivity() {
 
     private fun triggerFallback(trigger: FallbackTrigger) {
         if (destroyed || fallbackInProgress) return
-        diagnostics = diagnostics.copy(captureCount = captureCounter.get())
+        syncCaptureDiagnostics()
         if (diagnostics.status.isBlank() || diagnostics.status == CapturedStreamRules.STATUS_OK ||
             diagnostics.status == CapturedStreamRules.STATUS_CAPTURING
         ) {
@@ -1298,7 +1408,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         val url = YouTubeParser.canonicalWatchUrl(currentVideoId).ifBlank {
             YouTubeWebActivity.HOME_URL
         }
-        diagnostics = diagnostics.copy(captureCount = captureCounter.get())
+        syncCaptureDiagnostics()
         val diagLog = diagnostics.toShortLog()
         val intent = Intent(this, YouTubeWebActivity::class.java)
             .putExtra(YouTubeWebActivity.EXTRA_URL, url)
@@ -1370,6 +1480,7 @@ class VideoPlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         destroyed = true
+        unregisterServiceWorkerCapture()
         handler.removeCallbacksAndMessages(null)
         cancelExtraction()
         saveProgressNow()
@@ -1534,7 +1645,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         /**
          * Stage 2 주기 주입 스크립트:
          * - 모든 <video> 무음 유지
-         * - movie_player 최고 화질(최대 hd1080)으로 강제
+         * - movie_player 가용 최고 화질(highres > hd2160 > hd1440 > hd1080 > hd720 > ...)으로 강제
          * - 일시정지면 muted 재생 시도 + 큰 재생 버튼 클릭
          */
         private val STAGE2_JS = """
@@ -1555,10 +1666,12 @@ class VideoPlayerActivity : AppCompatActivity() {
                 if (p) {
                   try {
                     var levels = (p.getAvailableQualityLevels && p.getAvailableQualityLevels()) || [];
-                    var best = levels.length ? levels[0] : 'hd1080';
-                    if ((best === 'highres' || best === 'hd2160' || best === 'hd1440') && levels.indexOf('hd1080') >= 0) {
-                      best = 'hd1080';
+                    var order = ['highres','hd2160','hd1440','hd1080','hd720','large','medium','small','tiny'];
+                    var best = '';
+                    for (var qi = 0; qi < order.length; qi++) {
+                      if (levels.indexOf(order[qi]) >= 0) { best = order[qi]; break; }
                     }
+                    if (!best) best = levels.length ? levels[0] : 'highres';
                     if (p.setPlaybackQualityRange) {
                       try { p.setPlaybackQualityRange(best, best); } catch (e2) {}
                     }
@@ -1591,6 +1704,69 @@ class VideoPlayerActivity : AppCompatActivity() {
                 if (v.paused || v.ended) return 'paused';
                 return 'playing';
               } catch (e) { return 'missing'; }
+            })()
+        """.trimIndent()
+
+        /**
+         * performance.getEntriesByType('resource') 와 <video>.currentSrc 에서 googlevideo videoplayback URL 만 추려
+         * JSON 으로 돌려줍니다. URL 은 내부 버퍼로만 전달되며 로그·진단·토스트에는 절대 쓰지 않습니다.
+         * 함께 window.ytplayer.config.args.player_response / movie_player.getVideoData() 로
+         * 실제 요청 호스트 토큰(ph: googlevideo / other / none)도 가볍게 판별합니다.
+         */
+        private val PERF_CAPTURE_JS = """
+            (function(){
+              try {
+                var entries = [];
+                try { entries = (performance && performance.getEntriesByType) ? performance.getEntriesByType('resource') : []; } catch (e0) { entries = []; }
+                var total = entries ? entries.length : 0;
+                var urls = [];
+                var seen = {};
+                for (var i = 0; i < total; i++) {
+                  var n = (entries[i] && entries[i].name) ? String(entries[i].name) : '';
+                  if (!n || n.indexOf('googlevideo.com/videoplayback') < 0) continue;
+                  if (seen[n]) continue;
+                  seen[n] = 1;
+                  urls.push(n);
+                }
+                try {
+                  var v = document.querySelector('video');
+                  var cur = v ? String(v.currentSrc || v.src || '') : '';
+                  if (cur && cur.indexOf('googlevideo.com/videoplayback') >= 0 && !seen[cur]) {
+                    seen[cur] = 1;
+                    urls.push(cur);
+                  }
+                } catch (e1) {}
+                if (urls.length > 24) urls = urls.slice(urls.length - 24);
+                var ph = 'none';
+                try {
+                  var pr = null;
+                  try { pr = (window.ytplayer && ytplayer.config && ytplayer.config.args) ? ytplayer.config.args.player_response : null; } catch (e2) {}
+                  if (pr && typeof pr === 'object') {
+                    try { pr = JSON.stringify(pr); } catch (e3) { pr = null; }
+                  }
+                  if (typeof pr === 'string' && pr.length > 0) {
+                    ph = pr.indexOf('googlevideo.com/videoplayback') >= 0 ? 'googlevideo' : 'other';
+                  } else {
+                    var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                    if (mp && typeof mp.getVideoData === 'function') {
+                      var d = mp.getVideoData();
+                      if (d) {
+                        var s = '';
+                        try { s = JSON.stringify(d); } catch (e4) { s = ''; }
+                        ph = s.indexOf('googlevideo.com') >= 0 ? 'googlevideo' : 'other';
+                      }
+                    } else {
+                      var v2 = document.querySelector('video');
+                      var cs = v2 ? String(v2.currentSrc || v2.src || '') : '';
+                      if (cs.indexOf('googlevideo.com/videoplayback') >= 0) ph = 'googlevideo';
+                      else if (cs) ph = 'other';
+                    }
+                  }
+                } catch (e5) {}
+                return JSON.stringify({n: total, u: urls, ph: ph});
+              } catch (e) {
+                return JSON.stringify({n: 0, u: [], ph: 'none'});
+              }
             })()
         """.trimIndent()
     }

@@ -466,18 +466,27 @@ class CapturedStreamRulesTest {
             pageUrlHost = "m",
             extractFound = true,
             videoPlayState = "playing",
-            captureCount = 5
+            captureCount = 5,
+            webCaptureCount = 1,
+            swCaptureCount = 2,
+            perfCaptureCount = 2,
+            swSupported = true,
+            resEntryCount = 10,
+            playerHost = "googlevideo"
         ).toShortLog()
 
         val expectedPrefix = "id=dQw4w9WgXcQ stage=2 status=SABR_ONLY cipherCount=14 " +
             "maxAvailHeight=1080 capturedItags=137,140 sabrSeen=true error=ERROR_CODE_IO_BAD_HTTP_STATUS " +
-            "extractAttempt=2 pageUrlHost=m extractFound=true videoPlayState=playing captureCount=5"
+            "extractAttempt=2 pageUrlHost=m extractFound=true videoPlayState=playing captureCount=5 " +
+            "webCaptureCount=1 swCaptureCount=2 perfCaptureCount=2 swSupported=true " +
+            "resEntryCount=10 playerHost=googlevideo"
         assertEquals(expectedPrefix, log)
 
         val keys = listOf(
             "id=", "stage=", "status=", "cipherCount=", "maxAvailHeight=", "capturedItags=",
             "sabrSeen=", "error=", "extractAttempt=", "pageUrlHost=", "extractFound=",
-            "videoPlayState=", "captureCount="
+            "videoPlayState=", "captureCount=", "webCaptureCount=", "swCaptureCount=",
+            "perfCaptureCount=", "swSupported=", "resEntryCount=", "playerHost="
         )
         keys.forEach { assertTrue("missing $it", log.contains(it)) }
 
@@ -496,7 +505,12 @@ class CapturedStreamRulesTest {
             pageUrlHost = "https://evil.com/watch?v=x&sig=SECRET",
             videoPlayState = "Cookie=1;playing",
             extractAttempt = 99,
-            captureCount = -5
+            captureCount = -5,
+            webCaptureCount = -1,
+            swCaptureCount = -2,
+            perfCaptureCount = -3,
+            resEntryCount = -4,
+            playerHost = "https://evil.com/videoplayback?sig=SECRET&Cookie=1"
         ).toShortLog()
         assertFalse(log.contains("://"))
         assertFalse(log.contains("sig="))
@@ -507,6 +521,11 @@ class CapturedStreamRulesTest {
         assertTrue(log.contains("pageUrlHost= "))
         assertTrue(log.contains("videoPlayState=missing"))
         assertTrue(log.contains("captureCount=0"))
+        assertTrue(log.contains("webCaptureCount=0"))
+        assertTrue(log.contains("swCaptureCount=0"))
+        assertTrue(log.contains("perfCaptureCount=0"))
+        assertTrue(log.contains("resEntryCount=0"))
+        assertTrue(log.contains("playerHost=none"))
     }
 
     @Test
@@ -517,6 +536,12 @@ class CapturedStreamRulesTest {
         assertTrue(log.contains("extractFound=false"))
         assertTrue(log.contains("videoPlayState=missing"))
         assertTrue(log.contains("captureCount=0"))
+        assertTrue(log.contains("webCaptureCount=0"))
+        assertTrue(log.contains("swCaptureCount=0"))
+        assertTrue(log.contains("perfCaptureCount=0"))
+        assertTrue(log.contains("swSupported=false"))
+        assertTrue(log.contains("resEntryCount=0"))
+        assertTrue(log.contains("playerHost=none"))
     }
 
     @Test
@@ -622,10 +647,196 @@ class CapturedStreamRulesTest {
 
     @Test
     fun targetHeightRules() {
+        assertEquals(2160, CapturedStreamRules.targetHeightFor(2160))
+        assertEquals(2160, CapturedStreamRules.targetHeightFor(4320))
+        assertEquals(1440, CapturedStreamRules.targetHeightFor(1440))
         assertEquals(1080, CapturedStreamRules.targetHeightFor(1080))
-        assertEquals(1080, CapturedStreamRules.targetHeightFor(2160))
         assertEquals(720, CapturedStreamRules.targetHeightFor(720))
         assertEquals(720, CapturedStreamRules.targetHeightFor(0))
         assertEquals(480, CapturedStreamRules.targetHeightFor(480))
+    }
+
+    // ---------------------------------------------------------------- 4K(2160p) / 1440p / 8K
+
+    @Test
+    fun classifies4k1440pAnd8kItags() {
+        val v266 = CapturedStreamRules.classify(vp(266))!!
+        assertTrue(v266.isVideo)
+        assertEquals(2160, v266.height)
+        assertEquals("avc1", v266.codecFamily)
+
+        val v313 = CapturedStreamRules.classify(vp(313))!!
+        assertEquals(2160, v313.height)
+        assertEquals("vp9", v313.codecFamily)
+
+        val v315 = CapturedStreamRules.classify(vp(315))!!
+        assertEquals(2160, v315.height)
+        assertEquals("2160p60", v315.qualityLabel)
+        assertEquals("vp9", v315.codecFamily)
+
+        val v304 = CapturedStreamRules.classify(vp(304))!!
+        assertEquals(2160, v304.height)
+        assertEquals("vp9", v304.codecFamily)
+
+        val v401 = CapturedStreamRules.classify(vp(401))!!
+        assertEquals(2160, v401.height)
+        assertEquals("av01", v401.codecFamily)
+
+        val v264 = CapturedStreamRules.classify(vp(264))!!
+        assertEquals(1440, v264.height)
+        assertEquals("avc1", v264.codecFamily)
+
+        val v271 = CapturedStreamRules.classify(vp(271))!!
+        assertEquals(1440, v271.height)
+        assertEquals("vp9", v271.codecFamily)
+
+        val v308 = CapturedStreamRules.classify(vp(308))!!
+        assertEquals(1440, v308.height)
+        assertEquals("1440p60", v308.qualityLabel)
+        assertEquals("vp9", v308.codecFamily)
+
+        val v400 = CapturedStreamRules.classify(vp(400))!!
+        assertEquals(1440, v400.height)
+        assertEquals("av01", v400.codecFamily)
+
+        val v571 = CapturedStreamRules.classify(vp(571))!!
+        assertEquals(4320, v571.height)
+        assertEquals("av01", v571.codecFamily)
+
+        val v702 = CapturedStreamRules.classify(vp(702))!!
+        assertEquals(4320, v702.height)
+        assertEquals("4320p60", v702.qualityLabel)
+        assertEquals("av01", v702.codecFamily)
+    }
+
+    @Test
+    fun selects4kOver1080AndPrefersAvc1ThenVp9ThenAv01AtSameHeight() {
+        val buffer = CapturedStreamBuffer(
+            targetHeight = CapturedStreamRules.targetHeightFor(2160),
+            startMs = 0L
+        )
+        assertEquals(2160, buffer.targetHeight)
+        assertEquals(CapturedStreamRules.RecordResult.ACCEPTED, buffer.record(vp(137), 100L))
+        assertEquals(
+            CapturedStreamRules.RecordResult.ACCEPTED,
+            buffer.record(vp(140, mime = "audio%2Fmp4"), 120L)
+        )
+        // 1080p 쌍만 있으면 목표(2160) 미만 → 확정하지 않고 더 높은 화질을 기다립니다.
+        assertFalse(buffer.tick(1_000L).shouldFinalize)
+        assertEquals(1080, buffer.bestVideo()!!.height)
+
+        assertEquals(CapturedStreamRules.RecordResult.ACCEPTED, buffer.record(vp(401), 1_500L))
+        assertEquals(CapturedStreamRules.RecordResult.ACCEPTED, buffer.record(vp(313), 1_600L))
+        assertEquals(CapturedStreamRules.RecordResult.ACCEPTED, buffer.record(vp(266), 1_700L))
+        val best = buffer.bestVideo()!!
+        assertEquals(2160, best.height)
+        // 같은 2160p 안에서는 avc1(266) > vp9(313) > av01(401) 우선입니다.
+        assertEquals(266, best.itag)
+        assertEquals("avc1", best.codecFamily)
+
+        val done = buffer.tick(2_200L)
+        assertTrue(done.shouldFinalize)
+        assertEquals(CapturedStreamRules.STATUS_OK, done.status)
+        val selection = buffer.buildSelection() as StreamSelection.Merged
+        assertEquals(2160, selection.height)
+        assertEquals("2160p", selection.qualityLabel)
+        assertEquals("avc1", selection.videoCodec)
+        assertTrue(selection.videoUrl.contains("itag=266"))
+        assertEquals(listOf(2160, 1080), selection.qualities.map { it.height })
+        assertEquals(2160, selection.autoHeight)
+
+        // 4K 후보가 vp9 뿐이어도 2160p 를 고릅니다.
+        val vp9Only = CapturedStreamBuffer(targetHeight = 2160, startMs = 0L)
+        vp9Only.record(vp(137), 100L)
+        vp9Only.record(vp(313), 110L)
+        vp9Only.record(vp(140, mime = "audio%2Fmp4"), 120L)
+        val vp9Sel = vp9Only.buildSelection() as StreamSelection.Merged
+        assertEquals(2160, vp9Sel.height)
+        assertEquals("vp9", vp9Sel.videoCodec)
+
+        // 1080p60(itag 299) 보다 해상도가 높은 2160p30(itag 313) 을 우선합니다.
+        val resolutionFirst = CapturedStreamBuffer(targetHeight = 2160, startMs = 0L)
+        resolutionFirst.record(vp(299), 100L)
+        resolutionFirst.record(vp(313), 110L)
+        resolutionFirst.record(vp(140, mime = "audio%2Fmp4"), 120L)
+        assertEquals(2160, resolutionFirst.bestVideo()!!.height)
+    }
+
+    // ---------------------------------------------------------------- performance resource 헬퍼
+
+    @Test
+    fun parsePerformanceResourcesNormalizesFiltersAndDeduplicates() {
+        val u137 = vp(137, range = "0-999")
+        val u313 = vp(313, range = "0-4095")
+        val payload = JSONObject().apply {
+            put("n", 42)
+            put("ph", "googlevideo")
+            put(
+                "u",
+                JSONArray(
+                    listOf(
+                        u137,
+                        u137,
+                        "https://www.youtube.com/watch?v=abc",
+                        "https://evilgooglevideo.com/videoplayback?itag=137",
+                        u313,
+                        "not a url"
+                    )
+                )
+            )
+        }.toString()
+        val result = CapturedStreamRules.parsePerformanceResources(payload)
+        assertEquals(42, result.resourceEntryCount)
+        assertEquals("googlevideo", result.playerHost)
+        assertEquals(2, result.videoplaybackUrls.size)
+        assertTrue(result.videoplaybackUrls[0].contains("itag=137"))
+        assertFalse(result.videoplaybackUrls[0].contains("range="))
+        assertFalse(result.videoplaybackUrls[0].contains("rn="))
+        assertFalse(result.videoplaybackUrls[0].contains("rbuf="))
+        assertTrue(result.videoplaybackUrls[0].contains("sig=SIGVALUE123"))
+        assertTrue(result.videoplaybackUrls[1].contains("itag=313"))
+
+        val limited = CapturedStreamRules.parsePerformanceResources(payload, maxUrls = 1)
+        assertEquals(1, limited.videoplaybackUrls.size)
+
+        // URL 배열만 온 경우와, 문자열로 한 번 더 감싼 경우도 허용합니다.
+        val arrayOnly = JSONArray(listOf(u137, u313)).toString()
+        val r2 = CapturedStreamRules.parsePerformanceResources(arrayOnly)
+        assertEquals(2, r2.resourceEntryCount)
+        assertEquals(2, r2.videoplaybackUrls.size)
+        assertEquals("none", r2.playerHost)
+
+        val quoted = CapturedStreamRules.parsePerformanceResources(JSONObject.quote(payload))
+        assertEquals(42, quoted.resourceEntryCount)
+        assertEquals(2, quoted.videoplaybackUrls.size)
+        assertEquals("googlevideo", quoted.playerHost)
+    }
+
+    @Test
+    fun parsePerformanceResourcesIsSafeOnInvalidOrHostileInput() {
+        val empty = CapturedStreamRules.parsePerformanceResources(null)
+        assertEquals(0, empty.resourceEntryCount)
+        assertTrue(empty.videoplaybackUrls.isEmpty())
+        assertEquals("none", empty.playerHost)
+
+        val invalid = CapturedStreamRules.parsePerformanceResources("{not json")
+        assertEquals(0, invalid.resourceEntryCount)
+        assertTrue(invalid.videoplaybackUrls.isEmpty())
+        assertEquals("none", invalid.playerHost)
+
+        val hostile = JSONObject().apply {
+            put("n", -5)
+            put("ph", "https://evil.com/watch?v=x&sig=SECRET&Cookie=1")
+            put("u", JSONArray(listOf("https://www.youtube.com/videoplayback?itag=137")))
+        }.toString()
+        val r = CapturedStreamRules.parsePerformanceResources(hostile)
+        assertEquals(0, r.resourceEntryCount)
+        assertEquals("none", r.playerHost)
+        assertTrue(r.videoplaybackUrls.isEmpty())
+
+        assertEquals("googlevideo", CapturedStreamRules.normalizePlayerHost(" GOOGLEVIDEO "))
+        assertEquals("other", CapturedStreamRules.normalizePlayerHost("other"))
+        assertEquals("none", CapturedStreamRules.normalizePlayerHost("googlevideo.com/videoplayback?x=1"))
+        assertEquals("none", CapturedStreamRules.normalizePlayerHost(null))
     }
 }

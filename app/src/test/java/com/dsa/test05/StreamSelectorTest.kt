@@ -145,6 +145,29 @@ class StreamSelectorTest {
     }
 
     @Test
+    fun selects4kAdaptiveStreamOver1080WhenPlainUrlsAvailable() {
+        val json = response(
+            adaptive = listOf(
+                video(137, 1080, "avc1.640028", bitrate = 4_500_000),
+                video(313, 2160, "vp09.00.51.08", bitrate = 18_000_000),
+                video(266, 2160, "avc1.640033", bitrate = 22_000_000),
+                audio(140, "mp4a", 128_000)
+            )
+        )
+        val selection = StreamSelector.select(json) as StreamSelection.Merged
+        assertEquals(2160, selection.height)
+        assertEquals("2160p", selection.qualityLabel)
+        assertEquals("avc1", selection.videoCodec)
+        assertTrue(selection.videoUrl.contains("itag=266"))
+        assertEquals(2160, selection.autoHeight)
+        assertEquals(listOf(2160, 1080), selection.qualities.map { it.height })
+
+        val inv = StreamSelector.inventory(json)
+        assertEquals(2160, inv.maxAvailableHeight)
+        assertEquals(2160, CapturedStreamRules.targetHeightFor(inv.maxAvailableHeight))
+    }
+
+    @Test
     fun prefersAvc1OverAv01AtSameResolutionEvenWithLowerBitrate() {
         val json = response(
             adaptive = listOf(

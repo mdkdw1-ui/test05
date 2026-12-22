@@ -1,5 +1,8 @@
 package com.dsa.test05
 
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
@@ -75,8 +78,20 @@ data class PlaybackDiagnostics(
     val extractFound: Boolean = false,
     /** 숨김 WebView 의 <video> 상태: playing / paused / missing. */
     val videoPlayState: String = "missing",
-    /** shouldInterceptRequest 로 가로챈 videoplayback 총 요청 수. */
-    val captureCount: Int = 0
+    /** 3중 캡처(WebView + ServiceWorker + performance)를 합친 videoplayback 총 요청 수. */
+    val captureCount: Int = 0,
+    /** WebViewClient.shouldInterceptRequest 경로로 본 videoplayback 요청 수. */
+    val webCaptureCount: Int = 0,
+    /** ServiceWorkerClient.shouldInterceptRequest 경로로 본 videoplayback 요청 수. */
+    val swCaptureCount: Int = 0,
+    /** performance resource API(+currentSrc) 경로로 새로 수집한 videoplayback 요청 수. */
+    val perfCaptureCount: Int = 0,
+    /** ServiceWorkerController 사용 가능·등록 성공 여부. */
+    val swSupported: Boolean = false,
+    /** performance.getEntriesByType('resource') 총 항목 수(숫자만). */
+    val resEntryCount: Int = 0,
+    /** player_response / movie_player 에서 본 실제 요청 호스트 토큰: googlevideo / other / none. */
+    val playerHost: String = "none"
 ) {
     fun toShortLog(): String {
         val safeId = CapturedStreamRules.sanitizeVideoId(id)
@@ -87,13 +102,30 @@ data class PlaybackDiagnostics(
         val safePlay = CapturedStreamRules.normalizePlayState(videoPlayState)
         val safeAttempt = extractAttempt.coerceIn(0, 2)
         val safeCaptures = captureCount.coerceAtLeast(0)
+        val safeWeb = webCaptureCount.coerceAtLeast(0)
+        val safeSw = swCaptureCount.coerceAtLeast(0)
+        val safePerf = perfCaptureCount.coerceAtLeast(0)
+        val safeRes = resEntryCount.coerceAtLeast(0)
+        val safePlayerHost = CapturedStreamRules.normalizePlayerHost(playerHost)
         val itags = capturedItags.distinct().take(16).joinToString(",")
         return "id=$safeId stage=$safeStage status=$safeStatus cipherCount=$cipherCount " +
             "maxAvailHeight=$maxAvailHeight capturedItags=$itags sabrSeen=$sabrSeen error=$safeError " +
             "extractAttempt=$safeAttempt pageUrlHost=$safeHost extractFound=$extractFound " +
-            "videoPlayState=$safePlay captureCount=$safeCaptures"
+            "videoPlayState=$safePlay captureCount=$safeCaptures webCaptureCount=$safeWeb " +
+            "swCaptureCount=$safeSw perfCaptureCount=$safePerf swSupported=$swSupported " +
+            "resEntryCount=$safeRes playerHost=$safePlayerHost"
     }
 }
+
+/**
+ * 페이지 JS 의 performance resource 요약을 파싱·정규화한 결과.
+ * `videoplaybackUrls` 는 ExoPlayer 재생 후보로만 쓰이며 진단·로그·토스트에 절대 쓰지 않습니다.
+ */
+data class PerfResourceParseResult(
+    val resourceEntryCount: Int,
+    val videoplaybackUrls: List<String>,
+    val playerHost: String = "none"
+)
 
 /**
  * Stage 2(폰 안에서 YouTube 자체 플레이어가 복호화한 HD URL 가로채기)의 순수 Kotlin 규칙.
@@ -284,12 +316,72 @@ object CapturedStreamRules {
         return sb.toString()
     }
 
-    /** Stage 2 목표 해상도: >=720p 또는 streamingData 최고 해상도(폰 디코더 안정성을 위해 1080p 상한). */
+    /** Stage 2 목표 해상도: 가용 최고 해상도를 4K(2160p) 상한까지 그대로 사용합니다. */
     fun targetHeightFor(maxAvailableHeight: Int): Int = when {
-        maxAvailableHeight >= 1080 -> 1080
-        maxAvailableHeight >= 720 -> 720
-        maxAvailableHeight > 0 -> maxAvailableHeight
-        else -> 720
+        maxAvailableHeight <= 0 -> 720
+        maxAvailableHeight >= 2160 -> 2160
+        else -> maxAvailableHeight
+    }
+
+    /** player_response 호스트 토큰은 googlevideo / other / none 만 허용합니다(URL·토큰 차단). */
+    fun normalizePlayerHost(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        "googlevideo" -> "googlevideo"
+        "other" -> "other"
+        else -> "none"
+    }
+
+    /**
+     * 페이지 JS 가 돌려준 performance resource 요약을 파싱·정규화합니다.
+     * - `{"n":총항목수,"u":["https://.../videoplayback?...",...],"ph":"googlevideo"}`
+     * - 또는 URL 배열만 온 경우(문자열로 한 번 더 감싼 경우 포함)도 허용합니다.
+     * googlevideo 의 /videoplayback 이 아닌 URL 은 모두 버리고, 정규화한 URL 은 순서를 유지한 채 중복만 제거합니다.
+     */
+    @Suppress("UNCHECKED_CAST")
+    fun parsePerformanceResources(rawJson: String?, maxUrls: Int = 24): PerfResourceParseResult {
+        if (rawJson.isNullOrBlank()) return PerfResourceParseResult(0, emptyList(), "none")
+        val first: Any = try {
+            JSONTokener(rawJson.trim()).nextValue()
+        } catch (_: Exception) {
+            return PerfResourceParseResult(0, emptyList(), "none")
+        }
+        val payload: Any = if (first is String) {
+            try {
+                JSONTokener(first).nextValue()
+            } catch (_: Exception) {
+                return PerfResourceParseResult(0, emptyList(), "none")
+            }
+        } else first
+        var entryCount = 0
+        var host = "none"
+        val rawUrls = ArrayList<String>()
+        when (payload) {
+            is JSONObject -> {
+                entryCount = payload.optInt("n", 0).coerceAtLeast(0)
+                host = normalizePlayerHost(payload.optString("ph", "none"))
+                val arr = payload.optJSONArray("u")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val u = arr.optString(i, "")
+                        if (u.isNotBlank()) rawUrls.add(u)
+                    }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until payload.length()) {
+                    val u = payload.optString(i, "")
+                    if (u.isNotBlank()) rawUrls.add(u)
+                }
+                entryCount = rawUrls.size
+            }
+            else -> return PerfResourceParseResult(0, emptyList(), "none")
+        }
+        val unique = LinkedHashSet<String>()
+        for (raw in rawUrls) {
+            val normalized = normalizePlaybackUrl(raw.trim()) ?: continue
+            unique.add(normalized)
+            if (unique.size >= maxUrls.coerceAtLeast(1)) break
+        }
+        return PerfResourceParseResult(entryCount, unique.toList(), host)
     }
 
     fun isSupportedVideoCodec(codec: String): Boolean =
@@ -396,12 +488,20 @@ object CapturedStreamRules {
         put(160, video(160, 144, 100_000, "avc1.4d400c", "mp4"))
         put(278, video(278, 144, 90_000, "vp09.00.10.08", "webm"))
         put(394, video(394, 144, 90_000, "av01.0.00M.08", "mp4"))
-        // 1440p / 2160p
+        // 1440p (2K)
+        put(264, video(264, 1440, 10_000_000, "avc1.640032", "mp4"))
         put(271, video(271, 1440, 9_000_000, "vp09.00.50.08", "webm"))
         put(308, video(308, 1440, 12_000_000, "vp09.00.50.09", "webm", "1440p60"))
         put(400, video(400, 1440, 9_000_000, "av01.0.12M.08", "mp4"))
+        // 2160p (4K)
+        put(266, video(266, 2160, 22_000_000, "avc1.640033", "mp4"))
         put(313, video(313, 2160, 18_000_000, "vp09.00.51.08", "webm"))
+        put(304, video(304, 2160, 20_000_000, "vp09.02.51.10", "webm", "2160p HDR"))
+        put(315, video(315, 2160, 26_000_000, "vp09.00.51.09", "webm", "2160p60"))
         put(401, video(401, 2160, 18_000_000, "av01.0.14M.08", "mp4"))
+        // 4320p (8K) — 분류만 지원
+        put(571, video(571, 4320, 40_000_000, "av01.0.16M.08", "mp4", "4320p"))
+        put(702, video(702, 4320, 60_000_000, "av01.0.16M.10", "mp4", "4320p60"))
         // progressive(muxed)
         put(17, muxed(17, 144, 60_000))
         put(18, muxed(18, 360, 500_000))

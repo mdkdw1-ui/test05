@@ -1244,7 +1244,7 @@ class YouTubeWebActivity : AppCompatActivity() {
             })()
         """.trimIndent()
 
-        /** 유튜브 플레이어에 최고 화질(가용 목록 첫 번째)을 반복 요청. */
+        /** 유튜브 플레이어에 가용 최고 화질(highres > hd2160 > hd1440 > hd1080 > hd720 > ...)을 반복 요청. */
         private val QUALITY_BOOST_JS = """
             (function(){
               try {
@@ -1254,7 +1254,10 @@ class YouTubeWebActivity : AppCompatActivity() {
                 if(!v) return 'no';
                 var levels=mp.getAvailableQualityLevels();
                 if(!levels||!levels.length) return 'no';
-                var best=levels[0];
+                var order=['highres','hd2160','hd1440','hd1080','hd720','large','medium','small','tiny'];
+                var best='';
+                for(var qi=0;qi<order.length;qi++){ if(levels.indexOf(order[qi])>=0){ best=order[qi]; break; } }
+                if(!best) best=levels[0];
                 try { if(typeof mp.setPlaybackQualityRange==='function') mp.setPlaybackQualityRange(best,best); } catch(e1){}
                 try { if(typeof mp.setPlaybackQuality==='function') mp.setPlaybackQuality(best); } catch(e2){}
                 var cur='';
