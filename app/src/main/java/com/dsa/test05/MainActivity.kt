@@ -64,6 +64,7 @@ class MainActivity : AppCompatActivity() {
     private var searchQuery: String = ""
     private var privateOnly: Boolean = false
     private var unwatchedOnly: Boolean = false
+    private var viewMode: ViewMode = ViewMode.DEFAULT
 
     private var displayedVideos: List<TravelVideo> = emptyList()
     private var selectionMode: Boolean = false
@@ -91,6 +92,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fabAddVideo: ExtendedFloatingActionButton
     private lateinit var chipPrivateOnly: Chip
     private lateinit var chipUnwatchedOnly: Chip
+    private lateinit var chipGroupViewMode: ChipGroup
+    private lateinit var chipViewLarge: Chip
+    private lateinit var chipViewSmall: Chip
+    private lateinit var chipViewList: Chip
     private lateinit var searchEdit: EditText
     private lateinit var adapter: VideoAdapter
 
@@ -223,6 +228,13 @@ class MainActivity : AppCompatActivity() {
         fabAddVideo = findViewById(R.id.fabAddVideo)
         chipPrivateOnly = findViewById(R.id.chipPrivateOnly)
         chipUnwatchedOnly = findViewById(R.id.chipUnwatchedOnly)
+        chipGroupViewMode = findViewById(R.id.chipGroupViewMode)
+        chipViewLarge = findViewById(R.id.chipViewLarge)
+        chipViewSmall = findViewById(R.id.chipViewSmall)
+        chipViewList = findViewById(R.id.chipViewList)
+        styleFolderChip(chipViewLarge)
+        styleFolderChip(chipViewSmall)
+        styleFolderChip(chipViewList)
         searchEdit = findViewById(R.id.searchEdit)
     }
 
@@ -274,6 +286,9 @@ class MainActivity : AppCompatActivity() {
             saveUiPrefs()
             refreshVideos()
         }
+        chipViewLarge.setOnClickListener { selectViewMode(ViewMode.LARGE) }
+        chipViewSmall.setOnClickListener { selectViewMode(ViewMode.SMALL) }
+        chipViewList.setOnClickListener { selectViewMode(ViewMode.LIST) }
 
         searchEdit.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -292,6 +307,24 @@ class MainActivity : AppCompatActivity() {
     private fun restoreFilterChips() {
         chipPrivateOnly.isChecked = privateOnly
         chipUnwatchedOnly.isChecked = unwatchedOnly
+        syncViewModeChips()
+    }
+
+    private fun syncViewModeChips() {
+        chipViewLarge.isChecked = viewMode == ViewMode.LARGE
+        chipViewSmall.isChecked = viewMode == ViewMode.SMALL
+        chipViewList.isChecked = viewMode == ViewMode.LIST
+    }
+
+    private fun selectViewMode(mode: ViewMode) {
+        if (viewMode == mode) {
+            syncViewModeChips()
+            return
+        }
+        viewMode = mode
+        saveUiPrefs()
+        syncViewModeChips()
+        refreshVideos()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -341,6 +374,7 @@ class MainActivity : AppCompatActivity() {
         }
         privateOnly = prefs.getBoolean("private_only", false)
         unwatchedOnly = prefs.getBoolean("unwatched_only", false)
+        viewMode = ViewMode.fromStoredName(prefs.getString(ViewMode.PREF_KEY, null))
         selectedFolderId = prefs.getString("selected_folder", null)
     }
 
@@ -349,6 +383,7 @@ class MainActivity : AppCompatActivity() {
             .putString("sort_mode", sortMode.name)
             .putBoolean("private_only", privateOnly)
             .putBoolean("unwatched_only", unwatchedOnly)
+            .putString(ViewMode.PREF_KEY, viewMode.storedName())
             .putString("selected_folder", selectedFolderId)
             .apply()
     }
@@ -473,7 +508,8 @@ class MainActivity : AppCompatActivity() {
             list = displayedVideos,
             selectionMode = selectionMode,
             selectedIds = selectedIds,
-            showFolderName = selectedFolderId == VideoQuery.ALL_FOLDERS
+            showFolderName = selectedFolderId == VideoQuery.ALL_FOLDERS,
+            viewMode = viewMode
         )
 
         val isEmpty = displayedVideos.isEmpty()
@@ -588,7 +624,8 @@ class MainActivity : AppCompatActivity() {
             list = displayedVideos,
             selectionMode = selectionMode,
             selectedIds = selectedIds,
-            showFolderName = selectedFolderId == VideoQuery.ALL_FOLDERS
+            showFolderName = selectedFolderId == VideoQuery.ALL_FOLDERS,
+            viewMode = viewMode
         )
         refreshSelectionCount()
     }
@@ -762,7 +799,11 @@ class MainActivity : AppCompatActivity() {
         val bottom = itemView.bottom.toFloat()
         if (right <= left || bottom <= top) return
 
-        val radius = dp(20).toFloat()
+        val radius = when (viewHolder.itemViewType) {
+            ViewMode.SMALL.ordinal -> dp(16)
+            ViewMode.LIST.ordinal -> dp(10)
+            else -> dp(20)
+        }.toFloat()
         val rect = RectF(left, top, right, bottom)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         val fraction = (abs(dX) / (itemView.width.coerceAtLeast(1) * 0.35f)).coerceIn(0f, 1f)
@@ -1071,7 +1112,8 @@ class MainActivity : AppCompatActivity() {
                             watched = if (sameVideo) existing.watched else false,
                             lastPositionMs = if (sameVideo) existing.lastPositionMs else 0L,
                             durationMs = if (sameVideo) existing.durationMs else 0L,
-                            lastWatchedAt = if (sameVideo) existing.lastWatchedAt else 0L
+                            lastWatchedAt = if (sameVideo) existing.lastWatchedAt else 0L,
+                            thumbnailUrl = if (sameVideo) existing.thumbnailUrl else ""
                         )
                         if (!sameVideo) PlaybackStore.clear(this@MainActivity, existing.videoId)
                         savedId = existing.id
@@ -1427,6 +1469,7 @@ class MainActivity : AppCompatActivity() {
             val title: String,
             val visibility: String,
             val isPrivate: Boolean,
+            val thumbnailUrl: String,
             val existingFolderName: String?
         )
 
@@ -1447,6 +1490,7 @@ class MainActivity : AppCompatActivity() {
                         title = obj.optString("title").trim().ifBlank { "여행 동영상 $videoId" },
                         visibility = visibility,
                         isPrivate = isPrivate,
+                        thumbnailUrl = obj.optString("thumbnailUrl").trim(),
                         existingFolderName = duplicate?.let { dup ->
                             folders.firstOrNull { it.id == dup.folderId }?.name ?: "여행"
                         }
@@ -1459,12 +1503,44 @@ class MainActivity : AppCompatActivity() {
             toast("가져온 동영상이 없습니다")
             return
         }
+
+        // 이미 등록된 영상도 thumbnailUrl·로컬 썸네일이 비어 있으면 자동으로 보강합니다.
+        var existingThumbUpdated = 0
+        val prefetchEntries = ArrayList<Pair<String, String?>>()
+        for (item in collected) {
+            val duplicate = VideoRules.findDuplicate(videos, item.videoId)
+            if (duplicate != null && item.thumbnailUrl.isNotBlank() &&
+                duplicate.thumbnailUrl != item.thumbnailUrl
+            ) {
+                val idx = videos.indexOfFirst { it.id == duplicate.id }
+                if (idx >= 0) {
+                    videos[idx] = videos[idx].copy(thumbnailUrl = item.thumbnailUrl)
+                    existingThumbUpdated++
+                }
+            }
+            if (item.thumbnailUrl.isNotBlank()) prefetchEntries.add(item.videoId to item.thumbnailUrl)
+        }
+        if (existingThumbUpdated > 0) {
+            save()
+            refreshVideos()
+        }
+        if (prefetchEntries.isNotEmpty()) {
+            ThumbnailLoader.prefetch(this, prefetchEntries) {
+                if (!isFinishing && !isDestroyed) refreshVideos()
+            }
+        }
+
         val newCount = collected.count { it.existingFolderName == null }
         val existingCount = collected.size - newCount
         if (newCount == 0) {
+            val message = if (existingThumbUpdated > 0) {
+                "가져온 동영상이 모두 이미 등록되어 있습니다.\n\n기존 영상 ${existingThumbUpdated}개의 썸네일을 새로 저장하고 있어요. 잠시 후 목록에 표시됩니다."
+            } else {
+                "가져온 동영상이 모두 이미 등록되어 있습니다."
+            }
             AlertDialog.Builder(this)
                 .setTitle("내 동영상 ${collected.size}개")
-                .setMessage("가져온 동영상이 모두 이미 등록되어 있습니다.")
+                .setMessage(message)
                 .setPositiveButton("확인", null)
                 .show()
             return
@@ -1560,7 +1636,8 @@ class MainActivity : AppCompatActivity() {
                             url = YouTubeParser.canonicalWatchUrl(item.videoId),
                             videoId = item.videoId,
                             title = item.title,
-                            isPrivate = item.isPrivate
+                            isPrivate = item.isPrivate,
+                            thumbnailUrl = item.thumbnailUrl
                         )
                     )
                     added++
@@ -1606,44 +1683,78 @@ class MainActivity : AppCompatActivity() {
         private val onToggleSelect: (TravelVideo) -> Unit,
         private val folderNameProvider: (String) -> String,
         private val formatDuration: (Long) -> String
-    ) : RecyclerView.Adapter<VideoAdapter.Holder>() {
+    ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
         private var items: List<TravelVideo> = emptyList()
         private var selectionMode: Boolean = false
         private var selectedIds: Set<String> = emptySet()
         private var showFolderName: Boolean = false
+        private var viewMode: ViewMode = ViewMode.DEFAULT
 
         fun submit(
             list: List<TravelVideo>,
             selectionMode: Boolean,
             selectedIds: Set<String>,
-            showFolderName: Boolean
+            showFolderName: Boolean,
+            viewMode: ViewMode
         ) {
             this.items = list
             this.selectionMode = selectionMode
             this.selectedIds = selectedIds
             this.showFolderName = showFolderName
+            this.viewMode = viewMode
             notifyDataSetChanged()
         }
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
-            val view = LayoutInflater.from(parent.context)
-                .inflate(R.layout.item_video, parent, false)
-            return Holder(view)
+        override fun getItemViewType(position: Int): Int = viewMode.ordinal
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            val inflater = LayoutInflater.from(parent.context)
+            return when (ViewMode.values().getOrElse(viewType) { ViewMode.DEFAULT }) {
+                ViewMode.LARGE -> LargeHolder(inflater.inflate(R.layout.item_video, parent, false))
+                ViewMode.SMALL -> SmallHolder(inflater.inflate(R.layout.item_video_small, parent, false))
+                ViewMode.LIST -> ListHolder(inflater.inflate(R.layout.item_video_list, parent, false))
+            }
         }
 
         override fun getItemCount(): Int = items.size
 
-        override fun onBindViewHolder(holder: Holder, position: Int) {
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             val video = items[position]
+            when (holder) {
+                is LargeHolder -> bindLarge(holder, video)
+                is SmallHolder -> bindSmall(holder, video)
+                is ListHolder -> bindList(holder, video, position)
+            }
+        }
+
+        private fun bindClicks(itemView: View, check: CheckBox, video: TravelVideo) {
+            val isSelected = selectedIds.contains(video.id)
+            check.visibility = if (selectionMode) View.VISIBLE else View.GONE
+            check.isChecked = isSelected
+            check.alpha = if (isSelected) 1f else 0.75f
+            itemView.setOnClickListener { onClick(video) }
+            itemView.setOnLongClickListener {
+                onLongClick(video)
+                true
+            }
+            check.setOnClickListener { onToggleSelect(video) }
+        }
+
+        private fun progressPercent(video: TravelVideo): Int? =
+            if (!video.watched && video.durationMs > 0L && video.lastPositionMs > 0L) {
+                video.progressPercent
+            } else null
+
+        private fun folderMeta(video: TravelVideo): String? =
+            if (showFolderName) folderNameProvider(video.folderId).takeIf { it.isNotBlank() } else null
+
+        private fun bindLarge(holder: LargeHolder, video: TravelVideo) {
             holder.title.text = video.title
 
             val metaParts = mutableListOf<String>()
             if (video.recordedDate.isNotBlank()) metaParts.add("📅 ${video.recordedDate}")
-            if (showFolderName) {
-                val folderName = folderNameProvider(video.folderId)
-                if (folderName.isNotBlank()) metaParts.add("📁 $folderName")
-            }
+            folderMeta(video)?.let { metaParts.add("📁 $it") }
             if (video.isPrivate) metaParts.add("🔒 비공개")
             if (video.watched) metaParts.add("✓ 시청 완료")
             holder.meta.text = metaParts.joinToString(" · ")
@@ -1654,37 +1765,79 @@ class MainActivity : AppCompatActivity() {
             holder.memo.text = video.memo
             holder.memo.visibility = if (video.memo.isBlank()) View.GONE else View.VISIBLE
 
-            holder.selectionCheck.visibility = if (selectionMode) View.VISIBLE else View.GONE
-            val isSelected = selectedIds.contains(video.id)
-            holder.selectionCheck.isChecked = isSelected
-            holder.selectionCheck.alpha = if (isSelected) 1f else 0.75f
-
             if (video.hasResumePoint) {
                 holder.resumeBadge.visibility = View.VISIBLE
                 holder.resumeBadge.text = "▶ 이어보기 ${formatDuration(video.lastPositionMs)}"
             } else {
                 holder.resumeBadge.visibility = View.GONE
             }
-            if (!video.watched && video.durationMs > 0L && video.lastPositionMs > 0L) {
+            val percent = progressPercent(video)
+            if (percent != null) {
                 holder.watchProgress.visibility = View.VISIBLE
-                holder.watchProgress.setProgressCompat(video.progressPercent, false)
+                holder.watchProgress.setProgressCompat(percent, false)
             } else {
                 holder.watchProgress.visibility = View.GONE
             }
 
-            YouTubeUtils.loadThumbnail(holder.thumb, video.videoId, android.R.drawable.ic_media_play)
-
-            holder.itemView.setOnClickListener { onClick(video) }
-            holder.itemView.setOnLongClickListener {
-                onLongClick(video)
-                true
-            }
-            holder.selectionCheck.setOnClickListener { onToggleSelect(video) }
+            ThumbnailLoader.load(holder.thumb, video.videoId, video.thumbnailUrl, video.isPrivate)
+            bindClicks(holder.itemView, holder.selectionCheck, video)
             holder.copy.setOnClickListener { onCopy(video) }
             holder.share.setOnClickListener { onShare(video) }
         }
 
-        class Holder(view: View) : RecyclerView.ViewHolder(view) {
+        private fun bindSmall(holder: SmallHolder, video: TravelVideo) {
+            holder.title.text = video.title
+
+            val metaParts = mutableListOf<String>()
+            if (video.recordedDate.isNotBlank()) metaParts.add("📅 ${video.recordedDate}")
+            folderMeta(video)?.let { metaParts.add("📁 $it") }
+            if (video.hasResumePoint) metaParts.add("▶ ${formatDuration(video.lastPositionMs)}")
+            holder.meta.text = metaParts.joinToString(" · ")
+            holder.meta.visibility = if (metaParts.isEmpty()) View.GONE else View.VISIBLE
+
+            holder.privateBadge.visibility = if (video.isPrivate) View.VISIBLE else View.GONE
+            holder.watchedBadge.visibility = if (video.watched) View.VISIBLE else View.GONE
+            holder.resumeBadge.visibility = if (video.hasResumePoint) View.VISIBLE else View.GONE
+
+            val percent = progressPercent(video)
+            if (percent != null) {
+                holder.watchProgress.visibility = View.VISIBLE
+                holder.watchProgress.setProgressCompat(percent, false)
+            } else {
+                holder.watchProgress.visibility = View.GONE
+            }
+
+            ThumbnailLoader.load(holder.thumb, video.videoId, video.thumbnailUrl, video.isPrivate)
+            bindClicks(holder.itemView, holder.selectionCheck, video)
+        }
+
+        private fun bindList(holder: ListHolder, video: TravelVideo, position: Int) {
+            holder.title.text = video.title
+
+            holder.index.text = if (video.watched) "✓" else (position + 1).toString()
+            val indexColor = if (video.watched) R.color.watched_bg else R.color.text_tertiary
+            holder.index.setTextColor(ContextCompat.getColor(holder.itemView.context, indexColor))
+            holder.index.visibility = if (selectionMode) View.GONE else View.VISIBLE
+
+            val metaParts = mutableListOf<String>()
+            if (video.recordedDate.isNotBlank()) metaParts.add(video.recordedDate)
+            if (video.isPrivate) metaParts.add("🔒")
+            if (video.hasResumePoint) metaParts.add("▶ ${formatDuration(video.lastPositionMs)}")
+            holder.meta.text = metaParts.joinToString(" · ")
+            holder.meta.visibility = if (metaParts.isEmpty()) View.GONE else View.VISIBLE
+
+            val percent = progressPercent(video)
+            if (percent != null) {
+                holder.watchProgress.visibility = View.VISIBLE
+                holder.watchProgress.setProgressCompat(percent, false)
+            } else {
+                holder.watchProgress.visibility = View.GONE
+            }
+
+            bindClicks(holder.itemView, holder.selectionCheck, video)
+        }
+
+        class LargeHolder(view: View) : RecyclerView.ViewHolder(view) {
             val thumb: ImageView = view.findViewById(R.id.thumbImage)
             val title: TextView = view.findViewById(R.id.titleText)
             val meta: TextView = view.findViewById(R.id.metaText)
@@ -1694,6 +1847,25 @@ class MainActivity : AppCompatActivity() {
             val privateBadge: TextView = view.findViewById(R.id.privateBadge)
             val watchedBadge: TextView = view.findViewById(R.id.watchedBadge)
             val resumeBadge: TextView = view.findViewById(R.id.resumeBadge)
+            val selectionCheck: CheckBox = view.findViewById(R.id.selectionCheck)
+            val watchProgress: LinearProgressIndicator = view.findViewById(R.id.watchProgress)
+        }
+
+        class SmallHolder(view: View) : RecyclerView.ViewHolder(view) {
+            val thumb: ImageView = view.findViewById(R.id.thumbImage)
+            val title: TextView = view.findViewById(R.id.titleText)
+            val meta: TextView = view.findViewById(R.id.metaText)
+            val privateBadge: TextView = view.findViewById(R.id.privateBadge)
+            val watchedBadge: TextView = view.findViewById(R.id.watchedBadge)
+            val resumeBadge: TextView = view.findViewById(R.id.resumeBadge)
+            val selectionCheck: CheckBox = view.findViewById(R.id.selectionCheck)
+            val watchProgress: LinearProgressIndicator = view.findViewById(R.id.watchProgress)
+        }
+
+        class ListHolder(view: View) : RecyclerView.ViewHolder(view) {
+            val index: TextView = view.findViewById(R.id.listIndexText)
+            val title: TextView = view.findViewById(R.id.titleText)
+            val meta: TextView = view.findViewById(R.id.metaText)
             val selectionCheck: CheckBox = view.findViewById(R.id.selectionCheck)
             val watchProgress: LinearProgressIndicator = view.findViewById(R.id.watchProgress)
         }

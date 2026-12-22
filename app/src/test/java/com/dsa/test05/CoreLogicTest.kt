@@ -1,6 +1,7 @@
 package com.dsa.test05
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -220,6 +221,119 @@ class VideoQueryTest {
             TravelVideo(folderId = "f", url = "", videoId = "bbbbbbbbbbb", title = "B", recordedDate = "2026.5.10", createdAt = 2)
         )
         assertEquals(listOf("B", "A"), VideoQuery.sort(withDashes, SortMode.RECORDED_DESC).map { it.title })
+    }
+}
+
+class ViewModeTest {
+
+    @Test
+    fun parsesStoredNameAndFallsBackToDefault() {
+        assertEquals(ViewMode.LARGE, ViewMode.fromStoredName(null))
+        assertEquals(ViewMode.LARGE, ViewMode.fromStoredName(""))
+        assertEquals(ViewMode.LARGE, ViewMode.fromStoredName("   "))
+        assertEquals(ViewMode.SMALL, ViewMode.fromStoredName("SMALL"))
+        assertEquals(ViewMode.LIST, ViewMode.fromStoredName("list"))
+        assertEquals(ViewMode.SMALL, ViewMode.fromStoredName("  small  "))
+        assertEquals(ViewMode.LARGE, ViewMode.fromStoredName("unknown"))
+        assertEquals(ViewMode.LARGE, ViewMode.DEFAULT)
+    }
+
+    @Test
+    fun storedNameRoundTripsForEveryMode() {
+        for (mode in ViewMode.values()) {
+            assertEquals(mode, ViewMode.fromStoredName(mode.storedName()))
+        }
+        assertEquals("LARGE", ViewMode.LARGE.storedName())
+        assertEquals("SMALL", ViewMode.SMALL.storedName())
+        assertEquals("LIST", ViewMode.LIST.storedName())
+    }
+
+    @Test
+    fun thumbnailUsageAndLabelsMatchModes() {
+        assertTrue(ViewMode.LARGE.usesThumbnail)
+        assertTrue(ViewMode.SMALL.usesThumbnail)
+        assertFalse(ViewMode.LIST.usesThumbnail)
+        assertEquals("크게", ViewMode.LARGE.label)
+        assertEquals("작게", ViewMode.SMALL.label)
+        assertEquals("명단만", ViewMode.LIST.label)
+        assertEquals(3, ViewMode.values().size)
+    }
+}
+
+class ThumbnailRulesTest {
+
+    private val id = "dQw4w9WgXcQ"
+
+    @Test
+    fun candidateOrderIsCustomThenHqMqDefault() {
+        val custom = "https://i9.ytimg.com/vi_webp/$id/mqdefault_6s.webp?sqp=abc&rs=def"
+        val list = ThumbnailRules.candidateUrls(id, custom)
+        assertEquals(4, list.size)
+        assertEquals(custom, list[0].url)
+        assertEquals(ThumbnailCandidateKind.CUSTOM, list[0].kind)
+        assertEquals("https://i.ytimg.com/vi/$id/hqdefault.jpg", list[1].url)
+        assertEquals(ThumbnailCandidateKind.HQ, list[1].kind)
+        assertEquals("https://i.ytimg.com/vi/$id/mqdefault.jpg", list[2].url)
+        assertEquals(ThumbnailCandidateKind.MQ, list[2].kind)
+        assertEquals("https://i.ytimg.com/vi/$id/default.jpg", list[3].url)
+        assertEquals(ThumbnailCandidateKind.DEFAULT, list[3].kind)
+    }
+
+    @Test
+    fun candidateUrlsWithoutCustomOrWithInvalidVideoId() {
+        assertEquals(
+            listOf(ThumbnailCandidateKind.HQ, ThumbnailCandidateKind.MQ, ThumbnailCandidateKind.DEFAULT),
+            ThumbnailRules.candidateUrls(id, null).map { it.kind }
+        )
+        assertEquals(
+            listOf(ThumbnailCandidateKind.HQ, ThumbnailCandidateKind.MQ, ThumbnailCandidateKind.DEFAULT),
+            ThumbnailRules.candidateUrls(id, "javascript:alert(1)").map { it.kind }
+        )
+        assertTrue(ThumbnailRules.candidateUrls("bad", "https://example.com/a.jpg").isEmpty())
+        assertTrue(ThumbnailRules.candidateUrls("", null).isEmpty())
+    }
+
+    @Test
+    fun normalizesProtocolRelativeUrlAndRejectsNonHttp() {
+        assertEquals(
+            "https://i9.ytimg.com/vi/$id/hq.jpg",
+            ThumbnailRules.normalizeCustomUrl("  //i9.ytimg.com/vi/$id/hq.jpg  ")
+        )
+        assertEquals("http://example.com/a.jpg", ThumbnailRules.normalizeCustomUrl("http://example.com/a.jpg"))
+        assertNull(ThumbnailRules.normalizeCustomUrl(null))
+        assertNull(ThumbnailRules.normalizeCustomUrl(""))
+        assertNull(ThumbnailRules.normalizeCustomUrl("file:///sdcard/a.jpg"))
+        assertNull(ThumbnailRules.normalizeCustomUrl("not a url"))
+    }
+
+    @Test
+    fun rejectsYouTube404PlaceholderImage() {
+        // 비공개/삭제 영상에 i.ytimg.com이 돌려주는 120x90, 약 1,097바이트 자리표시 이미지
+        assertFalse(ThumbnailRules.isUsable(120, 90, 1097L))
+        assertFalse(ThumbnailRules.isUsable(120, 90, 1499L))
+        assertFalse(ThumbnailRules.isUsable(120, 90, 0L))
+        // 실제 썸네일
+        assertTrue(ThumbnailRules.isUsable(480, 360, 21011L))
+        assertTrue(ThumbnailRules.isUsable(120, 90, 2888L))
+        assertTrue(ThumbnailRules.isUsable(320, 180, 5000L))
+        assertFalse(ThumbnailRules.isUsable(0, 0, 5000L))
+        assertFalse(ThumbnailRules.isUsable(100, 80, 5000L))
+    }
+
+    @Test
+    fun cacheDecisionUsesMinimumValidBytes() {
+        assertFalse(ThumbnailRules.isUsableCacheFile(false, 5000L))
+        assertFalse(ThumbnailRules.isUsableCacheFile(true, 1097L))
+        assertFalse(ThumbnailRules.isUsableCacheFile(true, 0L))
+        assertTrue(ThumbnailRules.isUsableCacheFile(true, 1200L))
+        assertTrue(ThumbnailRules.isUsableCacheFile(true, 21011L))
+    }
+
+    @Test
+    fun cacheFileNameOnlyForValidVideoId() {
+        assertEquals("$id.jpg", ThumbnailRules.cacheFileName(id))
+        assertEquals("", ThumbnailRules.cacheFileName("bad"))
+        assertEquals("", ThumbnailRules.cacheFileName(""))
     }
 }
 

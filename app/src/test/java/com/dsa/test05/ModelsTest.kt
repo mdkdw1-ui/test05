@@ -74,6 +74,48 @@ class ModelsTest {
         assertEquals(0L, v.lastWatchedAt)
         assertFalse(v.isPrivate)
         assertEquals("LA01", v.title)
+        assertEquals("", v.thumbnailUrl)
+    }
+
+    @Test
+    fun backupRoundTripPreservesThumbnailUrlAndAllowsBlank() {
+        val video = TravelVideo(
+            id = "row1", folderId = "f1", url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            videoId = "dQw4w9WgXcQ", title = "비공개 LA01", isPrivate = true,
+            thumbnailUrl = "https://i9.ytimg.com/vi_webp/dQw4w9WgXcQ/mqdefault_6s.webp?sqp=abc&rs=def",
+            createdAt = 1000L
+        )
+        val json = BackupPayload(listOf(TripFolder(id = "f1", name = "LA")), listOf(video)).toJsonString()
+        val restored = BackupPayload.fromJsonString(json).normalized().videos.first()
+        assertEquals(
+            "https://i9.ytimg.com/vi_webp/dQw4w9WgXcQ/mqdefault_6s.webp?sqp=abc&rs=def",
+            restored.thumbnailUrl
+        )
+
+        val blank = video.copy(thumbnailUrl = "")
+        val blankRestored = TravelVideo.fromJson(blank.toJson())
+        assertEquals("", blankRestored.thumbnailUrl)
+    }
+
+    @Test
+    fun normalizedSanitizesThumbnailUrl() {
+        val raw = """
+            {
+              "folders": [{"id":"f1","name":"LA","createdAt":10}],
+              "videos": [
+                {"id":"v1","folderId":"f1","url":"https://youtu.be/dQw4w9WgXcQ","videoId":"dQw4w9WgXcQ","title":"프로토콜 상대 주소","thumbnailUrl":"//i9.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg","createdAt":1},
+                {"id":"v2","folderId":"f1","url":"https://youtu.be/aaaaaaaaaaa","videoId":"aaaaaaaaaaa","title":"잘못된 주소","thumbnailUrl":"javascript:alert(1)","createdAt":2},
+                {"id":"v3","folderId":"f1","url":"https://youtu.be/bbbbbbbbbbb","videoId":"bbbbbbbbbbb","title":"빈 주소","createdAt":3},
+                {"id":"v4","folderId":"f1","url":"https://youtu.be/ccccccccccc","videoId":"ccccccccccc","title":"다른 영상 주소","thumbnailUrl":"https://i9.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg","createdAt":4}
+              ]
+            }
+        """.trimIndent()
+        val data = BackupPayload.fromJsonString(raw).normalized()
+        assertEquals("https://i9.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg", data.videos[0].thumbnailUrl)
+        assertEquals("", data.videos[1].thumbnailUrl)
+        assertEquals("", data.videos[2].thumbnailUrl)
+        // videoId와 맞지 않는 썸네일 주소는 다른 영상의 것으로 남지 않게 비웁니다.
+        assertEquals("", data.videos[3].thumbnailUrl)
     }
 
     @Test

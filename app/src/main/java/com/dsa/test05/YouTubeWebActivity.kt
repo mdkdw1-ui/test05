@@ -579,11 +579,41 @@ class YouTubeWebActivity : AppCompatActivity() {
         val js = """
             (function(){
               var out=[]; var seen={};
+              function imgUrl(im){
+                if(!im) return '';
+                var src=im.currentSrc||im.src||im.getAttribute('src')||im.getAttribute('data-src')||im.getAttribute('data-thumb')||'';
+                if(!src && im.getAttribute('srcset')){
+                  src=(im.getAttribute('srcset')||'').split(',')[0].trim().split(' ')[0];
+                }
+                src=(src||'').trim();
+                if(src.indexOf('//')===0) src='https:'+src;
+                if(!/^https?:\/\//i.test(src)) return '';
+                if(!/\/vi(?:_webp)?\//.test(src)) return '';
+                return src;
+              }
+              function pickImg(el){
+                if(!el) return '';
+                if(el.tagName==='IMG'){ var own=imgUrl(el); if(own) return own; }
+                var imgs=el.querySelectorAll('img');
+                for(var i=0;i<imgs.length;i++){
+                  var u=imgUrl(imgs[i]);
+                  if(u) return u;
+                }
+                return '';
+              }
+              var imgMap={};
+              document.querySelectorAll('img').forEach(function(im){
+                var u=imgUrl(im);
+                if(!u) return;
+                var mm=u.match(/\/vi(?:_webp)?\/([A-Za-z0-9_-]{11})\//);
+                if(mm && !imgMap[mm[1]]) imgMap[mm[1]]=u;
+              });
               var anchors=document.querySelectorAll('a[href*="/video/"]');
               anchors.forEach(function(a){
                 var m=a.href.match(/\/video\/([A-Za-z0-9_-]{11})/);
                 if(!m || seen[m[1]]) return;
                 var row=a.closest('ytcp-video-row')||a.closest('tr')||a.closest('[role="row"]')||a.parentElement;
+                var thumbnailUrl=pickImg(row)||pickImg(a)||imgMap[m[1]]||'';
                 var text=row?row.innerText:'';
                 var titleEl=row?row.querySelector('#video-title,.video-title,ytcp-video-title'):null;
                 var title=titleEl?titleEl.innerText.trim():'';
@@ -596,16 +626,17 @@ class YouTubeWebActivity : AppCompatActivity() {
                 else if(/일부공개|Unlisted/.test(text)) visibility='일부공개';
                 else if(/공개|Public/.test(text)) visibility='공개';
                 seen[m[1]]=1;
-                out.push({videoId:m[1],title:title,visibility:visibility,isPrivate:visibility==='비공개'});
+                out.push({videoId:m[1],title:title,visibility:visibility,isPrivate:visibility==='비공개',thumbnailUrl:thumbnailUrl});
               });
               if(out.length===0){
                 var html=document.documentElement.innerHTML;
                 var re=/"videoId":"([A-Za-z0-9_-]{11})"/g; var mm;
                 while((mm=re.exec(html))!==null){
                   if(seen[mm[1]]) continue; seen[mm[1]]=1;
-                  out.push({videoId:mm[1],title:'',visibility:'',isPrivate:false});
+                  out.push({videoId:mm[1],title:'',visibility:'',isPrivate:false,thumbnailUrl:imgMap[mm[1]]||''});
                 }
               }
+              out.forEach(function(o){ if(!o.thumbnailUrl && imgMap[o.videoId]) o.thumbnailUrl=imgMap[o.videoId]; });
               return JSON.stringify(out);
             })()
         """.trimIndent()
@@ -624,14 +655,46 @@ class YouTubeWebActivity : AppCompatActivity() {
         val js = """
             (function(){
               var out=[]; var seen={};
+              function imgUrl(im){
+                if(!im) return '';
+                var src=im.currentSrc||im.src||im.getAttribute('src')||im.getAttribute('data-src')||im.getAttribute('data-thumb')||'';
+                if(!src && im.getAttribute('srcset')){
+                  src=(im.getAttribute('srcset')||'').split(',')[0].trim().split(' ')[0];
+                }
+                src=(src||'').trim();
+                if(src.indexOf('//')===0) src='https:'+src;
+                if(!/^https?:\/\//i.test(src)) return '';
+                if(!/\/vi(?:_webp)?\//.test(src)) return '';
+                return src;
+              }
+              function pickImg(el){
+                if(!el) return '';
+                if(el.tagName==='IMG'){ var own=imgUrl(el); if(own) return own; }
+                var imgs=el.querySelectorAll('img');
+                for(var i=0;i<imgs.length;i++){
+                  var u=imgUrl(imgs[i]);
+                  if(u) return u;
+                }
+                return '';
+              }
+              var imgMap={};
+              document.querySelectorAll('img').forEach(function(im){
+                var u=imgUrl(im);
+                if(!u) return;
+                var mm=u.match(/\/vi(?:_webp)?\/([A-Za-z0-9_-]{11})\//);
+                if(mm && !imgMap[mm[1]]) imgMap[mm[1]]=u;
+              });
               var anchors=document.querySelectorAll('a[href*="/watch?v="],a[href*="/shorts/"]');
               anchors.forEach(function(a){
                 var m=a.href.match(/(?:watch\?v=|shorts\/)([A-Za-z0-9_-]{11})/);
                 if(!m || seen[m[1]]) return;
+                var row=a.closest('ytd-rich-item-renderer')||a.closest('ytm-rich-item-renderer')||a.closest('ytm-video-with-context-renderer')||a.closest('ytd-video-renderer')||a.parentElement;
+                var thumbnailUrl=pickImg(a)||pickImg(row)||imgMap[m[1]]||'';
                 var title=(a.getAttribute('aria-label')||a.innerText||'').trim().split('\n')[0];
                 seen[m[1]]=1;
-                out.push({videoId:m[1],title:title,visibility:'',isPrivate:false});
+                out.push({videoId:m[1],title:title,visibility:'',isPrivate:false,thumbnailUrl:thumbnailUrl});
               });
+              out.forEach(function(o){ if(!o.thumbnailUrl && imgMap[o.videoId]) o.thumbnailUrl=imgMap[o.videoId]; });
               return JSON.stringify(out.slice(0,100));
             })()
         """.trimIndent()
@@ -664,14 +727,27 @@ class YouTubeWebActivity : AppCompatActivity() {
                 if (before == null) {
                     collectedById[videoId] = obj
                     added++
-                } else if (before.optString("visibility").isBlank() &&
-                    obj.optString("visibility").isNotBlank()
-                ) {
-                    collectedById[videoId] = obj
-                } else if (before.optString("title").isBlank() &&
-                    obj.optString("title").isNotBlank()
-                ) {
-                    collectedById[videoId] = obj
+                } else {
+                    // 새로 얻은 제목·공개범위·썸네일(서명 URL은 회차마다 갱신될 수 있음)을 합칩니다.
+                    val merged = JSONObject(before.toString())
+                    var changed = false
+                    val newTitle = obj.optString("title").trim()
+                    if (merged.optString("title").isBlank() && newTitle.isNotBlank()) {
+                        merged.put("title", newTitle)
+                        changed = true
+                    }
+                    val newVisibility = obj.optString("visibility").trim()
+                    if (merged.optString("visibility").isBlank() && newVisibility.isNotBlank()) {
+                        merged.put("visibility", newVisibility)
+                        merged.put("isPrivate", obj.optBoolean("isPrivate", newVisibility == "비공개"))
+                        changed = true
+                    }
+                    val newThumb = obj.optString("thumbnailUrl").trim()
+                    if (newThumb.isNotBlank() && newThumb != merged.optString("thumbnailUrl").trim()) {
+                        merged.put("thumbnailUrl", newThumb)
+                        changed = true
+                    }
+                    if (changed) collectedById[videoId] = merged
                 }
             }
         } catch (_: Exception) {

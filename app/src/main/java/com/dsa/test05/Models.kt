@@ -2,9 +2,29 @@ package com.dsa.test05
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.UUID
 
 enum class SortMode { DATE_DESC, DATE_ASC, TITLE_ASC, RECORDED_DESC, RECORDED_ASC }
+
+/** 영상 목록 보기 모드: 큰 카드 / 작은 가로 카드 / 명단만. */
+enum class ViewMode(val usesThumbnail: Boolean, val label: String) {
+    LARGE(usesThumbnail = true, label = "크게"),
+    SMALL(usesThumbnail = true, label = "작게"),
+    LIST(usesThumbnail = false, label = "명단만");
+
+    fun storedName(): String = name
+
+    companion object {
+        const val PREF_KEY = "view_mode"
+        val DEFAULT = LARGE
+
+        fun fromStoredName(raw: String?): ViewMode {
+            val key = raw?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            return values().firstOrNull { it.name == key } ?: DEFAULT
+        }
+    }
+}
 
 data class TripFolder(
     val id: String = UUID.randomUUID().toString(),
@@ -44,7 +64,9 @@ data class TravelVideo(
     val lastPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val lastWatchedAt: Long = 0L,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    /** YouTube Studio 등에서 수집한 썸네일 URL(서명 쿼리 포함 가능, 없으면 빈 값). */
+    val thumbnailUrl: String = ""
 ) {
     /** 이어보기 가능한 중간 지점인지 (시청 완료 전, 5초 이상, 95% 미만). */
     val hasResumePoint: Boolean
@@ -63,6 +85,7 @@ data class TravelVideo(
         put("isPrivate", isPrivate); put("watched", watched)
         put("lastPositionMs", lastPositionMs); put("durationMs", durationMs)
         put("lastWatchedAt", lastWatchedAt); put("createdAt", createdAt)
+        if (thumbnailUrl.isNotBlank()) put("thumbnailUrl", thumbnailUrl)
     }
 
     companion object {
@@ -79,7 +102,8 @@ data class TravelVideo(
             lastPositionMs = obj.optLong("lastPositionMs", 0L).coerceAtLeast(0L),
             durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
             lastWatchedAt = obj.optLong("lastWatchedAt", 0L).coerceAtLeast(0L),
-            createdAt = obj.optLong("createdAt", 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
+            createdAt = obj.optLong("createdAt", 0L).takeIf { it > 0L } ?: System.currentTimeMillis(),
+            thumbnailUrl = obj.optString("thumbnailUrl", "").trim()
         )
     }
 }
@@ -133,6 +157,13 @@ data class BackupPayload(val folders: List<TripFolder>, val videos: List<TravelV
             if (defaultFolderId != null && !folderIds.contains(v.folderId)) {
                 v = v.copy(folderId = defaultFolderId)
             }
+            val fixedThumb = ThumbnailRules.normalizeCustomUrl(v.thumbnailUrl).orEmpty()
+            val cleanThumb = if (fixedThumb.isNotBlank() && vid.isNotBlank() && !fixedThumb.contains(vid)) {
+                ""
+            } else {
+                fixedThumb
+            }
+            if (cleanThumb != v.thumbnailUrl) v = v.copy(thumbnailUrl = cleanThumb)
             if (v.durationMs <= 0L) {
                 v = v.copy(lastPositionMs = 0L)
             } else {
