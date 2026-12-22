@@ -1,0 +1,28 @@
+<com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
+xmlns:app="http://schemas.android.com/apk/res-auto"
+android:layout_width="match_parent"
+android:layout_height="wrap_content"
+android:layout_marginBottom="10dp"
+app:cardCornerRadius="12dp"
+app:cardElevation="2dp">
+
+<LinearLayout android:gravity="center_vertical" android:layout_height="wrap_content" android:layout_width="match_parent" android:orientation="horizontal" android:padding="10dp">
+
+    <ImageView android:contentDescription="동영상 썸네일" android:id="@+id/thumbImage" android:layout_height="64dp" android:layout_width="112dp" android:scaleType="centerCrop"/>
+
+    <LinearLayout android:layout_height="wrap_content" android:layout_marginStart="10dp" android:layout_weight="1" android:layout_width="0dp" android:orientation="vertical">
+
+        <TextView android:ellipsize="end" android:id="@+id/titleText" android:layout_height="wrap_content" android:layout_width="match_parent" android:maxLines="2" android:textStyle="bold"/>
+
+        <TextView android:ellipsize="end" android:id="@+id/metaText" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:layout_width="match_parent" android:maxLines="1" android:textAppearance="?attr/textAppearanceBodySmall"/>
+
+        <TextView android:ellipsize="end" android:id="@+id/memoText" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:layout_width="match_parent" android:maxLines="2" android:textAppearance="?attr/textAppearanceBodySmall"/>
+    </LinearLayout>
+
+    <ImageButton android:background="?attr/selectableItemBackgroundBorderless" android:contentDescription="링크 복사" android:id="@+id/btnCopyLink" android:layout_height="40dp" android:layout_width="40dp" app:srcCompat="@android:drawable/ic_menu_save"/>
+
+    <ImageButton android:background="?attr/selectableItemBackgroundBorderless" android:contentDescription="동영상 공유" android:id="@+id/btnShareVideo" android:layout_height="40dp" android:layout_width="40dp" app:srcCompat="@android:drawable/ic_menu_share"/>
+</LinearLayout>
+
+
+</com.google.android.material.card.MaterialCardView>
