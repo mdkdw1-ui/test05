@@ -13,11 +13,13 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.TextView
 import android.widget.CheckBox
 import android.widget.Toast
@@ -156,7 +158,8 @@ class MainActivity : AppCompatActivity() {
             importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
         }
         findViewById<ExtendedFloatingActionButton>(R.id.fabAddVideo).setOnClickListener {
-            showVideoDialog(null, "")
+            // 복사해 둔 유튜브 링크가 있으면 바로 채워서 엽니다.
+            showVideoDialog(null, clipboardYouTubeUrl())
         }
         sortButton.setOnClickListener {
             sortMode = when (sortMode) {
@@ -189,16 +192,67 @@ class MainActivity : AppCompatActivity() {
         handleSharedIntent(intent)
     }
 
+    private fun clipboardYouTubeUrl(): String {
+        return try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip
+            val text = if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+            } else ""
+            val url = YouTubeUtils.extractUrlFromSharedText(text)
+            if (YouTubeUtils.extractVideoId(url).isNotBlank()) url else ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun handleSharedIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val shared = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-            val url = YouTubeUtils.extractUrlFromSharedText(shared)
-            if (url.isNotBlank()) {
-                if (folders.isEmpty()) {
-                    toast("먼저 여행 폴더를 만들어 주세요")
-                    showFolderDialog(null)
-                } else {
-                    showVideoDialog(null, url)
+        if (intent?.action != Intent.ACTION_SEND || intent.type != "text/plain") return
+        val shared = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+        val url = YouTubeUtils.extractUrlFromSharedText(shared)
+        val videoId = YouTubeUtils.extractVideoId(url)
+        if (url.isBlank() || videoId.isBlank()) return
+        if (folders.isEmpty()) {
+            toast("먼저 여행 폴더를 만들어 주세요")
+            showFolderDialog(null)
+            return
+        }
+        val folder = currentFolder() ?: folders.first()
+        if (videos.any { it.videoId == videoId && it.folderId == folder.id }) {
+            toast("이미 '${folder.name}'에 있는 영상입니다")
+            return
+        }
+        // 유튜브에서 공유하면 입력창 없이 바로 현재 폴더에 추가합니다.
+        val sharedTitle = shared.lines()
+            .map { it.trim() }
+            .firstOrNull { it.isNotBlank() && !it.contains("http") }
+            .orEmpty()
+        val fallbackTitle = "여행 동영상 $videoId"
+        val video = TravelVideo(
+            folderId = folder.id,
+            url = url,
+            videoId = videoId,
+            title = sharedTitle.ifBlank { fallbackTitle }
+        )
+        videos.add(video)
+        selectedFolderId = folder.id
+        save()
+        refreshAll()
+        Snackbar.make(recycler, "'${folder.name}'에 추가했습니다", Snackbar.LENGTH_LONG)
+            .setAction("되돌리기") {
+                videos.removeAll { it.id == video.id }
+                save()
+                refreshAll()
+            }.show()
+        if (sharedTitle.isBlank()) {
+            YouTubeUtils.fetchTitle(videoId) { fetched ->
+                if (!fetched.isNullOrBlank()) {
+                    val index = videos.indexOfFirst { it.id == video.id }
+                    if (index >= 0 && videos[index].title == fallbackTitle) {
+                        videos[index] = videos[index].copy(title = fetched)
+                        save()
+                        refreshVideos()
+                    }
                 }
             }
         }
@@ -545,13 +599,53 @@ class MainActivity : AppCompatActivity() {
                 else -> ""
             }
             item.title + mark
-        }.toTypedArray()
-        val checked = BooleanArray(collected.size) { collected[it].videoId !in existingIds }
+        }
         val folderName = currentFolder()?.name ?: "내 유튜브 영상"
+        val newCount = collected.count { it.videoId !in existingIds }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), 0)
+        }
+        val hint = TextView(this).apply {
+            text = "새 영상 ${newCount}개가 미리 선택돼 있습니다. 빼고 싶은 것만 체크를 풀거나, 전체 해제한 뒤 골라 주세요."
+        }
+        container.addView(hint)
+        val buttonRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val selectAllButton = Button(this).apply { text = "새 영상 전체 선택" }
+        val clearButton = Button(this).apply { text = "전체 해제" }
+        buttonRow.addView(selectAllButton)
+        buttonRow.addView(clearButton)
+        container.addView(buttonRow)
+        val listView = ListView(this).apply {
+            choiceMode = ListView.CHOICE_MODE_MULTIPLE
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_list_item_multiple_choice,
+                labels
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(420)
+            )
+        }
+        container.addView(listView)
+        collected.forEachIndexed { index, item ->
+            listView.setItemChecked(index, item.videoId !in existingIds)
+        }
+        selectAllButton.setOnClickListener {
+            collected.forEachIndexed { index, item ->
+                listView.setItemChecked(index, item.videoId !in existingIds)
+            }
+        }
+        clearButton.setOnClickListener {
+            collected.indices.forEach { listView.setItemChecked(it, false) }
+        }
+
         AlertDialog.Builder(this)
             .setTitle("내 동영상 ${collected.size}개 · 추가할 영상 선택")
-            .setMessage("로그인한 계정의 동영상 목록입니다. 선택한 영상을 '$folderName' 폴더에 추가합니다.")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
+            .setMessage("선택한 영상을 '$folderName' 폴더에 추가합니다.")
+            .setView(container)
             .setPositiveButton("선택한 영상 추가") { _, _ ->
                 var folder = currentFolder()
                 if (folder == null) {
@@ -561,7 +655,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 var added = 0
                 collected.forEachIndexed { index, item ->
-                    if (!checked[index]) return@forEachIndexed
+                    if (!listView.isItemChecked(index)) return@forEachIndexed
                     if (videos.any { it.videoId == item.videoId && it.folderId == folder.id }) return@forEachIndexed
                     videos.add(
                         TravelVideo(

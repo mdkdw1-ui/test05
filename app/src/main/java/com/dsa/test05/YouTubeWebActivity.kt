@@ -23,6 +23,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
+import org.json.JSONObject
 import org.json.JSONTokener
 
 /**
@@ -40,6 +41,10 @@ class YouTubeWebActivity : AppCompatActivity() {
     private var collectStarted: Boolean = false
     private var collectAttempts: Int = 0
     private var collectFallback: Boolean = false
+    // 스크롤하며 모은 영상을 videoId 기준으로 누적합니다 (첫 화면만 가져오던 문제 수정).
+    private val collectedById = LinkedHashMap<String, JSONObject>()
+    private var collectRounds: Int = 0
+    private var noNewRounds: Int = 0
     private val handler = Handler(Looper.getMainLooper())
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -122,6 +127,9 @@ class YouTubeWebActivity : AppCompatActivity() {
                 collectStarted = false
                 collectAttempts = 0
                 collectFallback = false
+                collectedById.clear()
+                collectRounds = 0
+                noNewRounds = 0
                 startCollect()
             } else {
                 titleText.text = "내 동영상"
@@ -181,6 +189,9 @@ class YouTubeWebActivity : AppCompatActivity() {
         if (collectStarted) return
         collectStarted = true
         collectAttempts = 0
+        collectedById.clear()
+        collectRounds = 0
+        noNewRounds = 0
         titleText.text = "내 동영상 목록 가져오는 중…"
         Toast.makeText(this, "로그인 확인 · 내 동영상 목록을 가져옵니다", Toast.LENGTH_SHORT).show()
         webView.loadUrl(STUDIO_URL)
@@ -242,11 +253,44 @@ class YouTubeWebActivity : AppCompatActivity() {
             if (value is String) json = value
         } catch (_: Exception) {
         }
-        val count = try { JSONArray(json).length() } catch (_: Exception) { 0 }
-        if (count > 0) {
-            setResult(RESULT_OK, Intent().putExtra(EXTRA_COLLECTED_JSON, json))
-            Toast.makeText(this, "동영상 ${count}개를 찾았습니다", Toast.LENGTH_SHORT).show()
-            finish()
+        var added = 0
+        try {
+            val arr = JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val videoId = obj.optString("videoId")
+                if (videoId.length != 11) continue
+                val before = collectedById[videoId]
+                // 스튜디오에서 읽은 공개 상태가 더 정확하므로 빈 값으로 덮지 않습니다.
+                if (before == null) {
+                    collectedById[videoId] = obj
+                    added++
+                } else if (before.optString("visibility").isBlank() &&
+                    obj.optString("visibility").isNotBlank()
+                ) {
+                    collectedById[videoId] = obj
+                }
+            }
+        } catch (_: Exception) {
+        }
+        collectRounds++
+        if (collectedById.isNotEmpty()) {
+            titleText.text = "내 동영상 ${collectedById.size}개 찾는 중…"
+            if (added == 0) noNewRounds++ else noNewRounds = 0
+            // 새 영상이 더 안 나오거나 충분히 모았으면 끝냅니다.
+            if (noNewRounds >= 2 || collectRounds >= 12) {
+                val out = JSONArray()
+                collectedById.values.forEach { out.put(it) }
+                setResult(RESULT_OK, Intent().putExtra(EXTRA_COLLECTED_JSON, out.toString()))
+                Toast.makeText(this, "동영상 ${collectedById.size}개를 찾았습니다", Toast.LENGTH_SHORT).show()
+                finish()
+                return
+            }
+            webView.evaluateJavascript(
+                "window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight))",
+                null
+            )
+            handler.postDelayed({ if (studio) scrapeStudio() else scrapeFeedYou() }, 1600)
             return
         }
         collectAttempts++
@@ -257,6 +301,8 @@ class YouTubeWebActivity : AppCompatActivity() {
             // 스튜디오에서 못 읽으면 내 동영상 피드에서라도 목록을 가져옵니다.
             collectFallback = true
             collectAttempts = 0
+            collectRounds = 0
+            noNewRounds = 0
             webView.loadUrl(MY_VIDEOS_URL)
         } else if (!studio && collectAttempts < 3) {
             webView.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight)", null)
