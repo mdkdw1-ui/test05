@@ -54,6 +54,8 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
     private const val CACHE_SUFFIX = ".txt"
 
     private val JS_URL_REGEX = Regex(""""jsUrl"\s*:\s*"([^"]+)"""")
+    private val STS_REGEX = Regex(""""STS"\s*:\s*(\d+)""")
+    private val SIG_TS_REGEX = Regex("""signatureTimestamp[:=]\s*(\d+)""")
     private val PLAYER_HASH_REGEX = Regex("""/s/player/([a-fA-F0-9]{6,16})/""")
     private val N_PARAM_REGEX = Regex("""([?&])n=([^&#]+)""")
     private val SCRIPT_CLOSE_REGEX = Regex("</script", RegexOption.IGNORE_CASE)
@@ -76,6 +78,7 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
     @Volatile private var cachedPlayerHash: String = ""
     @Volatile private var cachedPlayerAtMs: Long = 0L
     @Volatile private var cachedPreprocessed: String = ""
+    @Volatile private var cachedSignatureTimestamp: Int = 0
 
     private data class PendingResult(
         val latch: CountDownLatch = CountDownLatch(1),
@@ -191,6 +194,33 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         }
     }
 
+
+    /** WEB_CREATOR InnerTube 요청에 넣을 signatureTimestamp(STS) 를 반환합니다(백그라운드 전용). */
+    fun currentSignatureTimestamp(): Int? {
+        val now = System.currentTimeMillis()
+        if (cachedSignatureTimestamp > 0 && (now - cachedPlayerAtMs) < PLAYER_META_TTL_MS) {
+            return cachedSignatureTimestamp
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return cachedSignatureTimestamp.takeIf { it > 0 }
+        }
+        return try {
+            val (playerUrl, _) = resolvePlayerMeta()
+            if (cachedSignatureTimestamp > 0) {
+                cachedSignatureTimestamp
+            } else {
+                val baseJs = fetchText(playerUrl)
+                val sts = SIG_TS_REGEX.find(baseJs)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                if (sts > 0) {
+                    cachedSignatureTimestamp = sts
+                    sts
+                } else null
+            }
+        } catch (_: Exception) {
+            cachedSignatureTimestamp.takeIf { it > 0 }
+        }
+    }
+
     override fun deobfuscateSignature(videoId: String, obfuscatedSig: String): String {
         val sig = obfuscatedSig.trim()
         if (sig.isEmpty()) throw IllegalStateException("EJS_EMPTY_SIG")
@@ -248,6 +278,9 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
                         .put("challenges", JSONArray().put(challenge))
                 ))
             val out = runInWebView(fullReq.toString(), SOLVE_FIRST_TIMEOUT_MS)
+            if (cachedSignatureTimestamp <= 0) {
+                SIG_TS_REGEX.find(baseJs)?.groupValues?.get(1)?.toIntOrNull()?.let { cachedSignatureTimestamp = it }
+            }
             val newPre = out.optString("preprocessed_player", "")
             if (newPre.isNotEmpty()) {
                 saveCachedPreprocessed(playerHash, newPre)
@@ -322,6 +355,13 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
             else -> "$ORIGIN/$rawPath"
         }
         val hash = PLAYER_HASH_REGEX.find(fullUrl)?.groupValues?.get(1) ?: "unknown"
+        val sts = (STS_REGEX.find(html)?.groupValues?.get(1)
+            ?: SIG_TS_REGEX.find(html)?.groupValues?.get(1))?.toIntOrNull() ?: 0
+        if (sts > 0) {
+            cachedSignatureTimestamp = sts
+        } else if (cachedPlayerHash != hash) {
+            cachedSignatureTimestamp = 0
+        }
         cachedPlayerUrl = fullUrl
         cachedPlayerHash = hash
         cachedPlayerAtMs = now

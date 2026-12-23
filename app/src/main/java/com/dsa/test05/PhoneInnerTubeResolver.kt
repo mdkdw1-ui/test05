@@ -234,19 +234,31 @@ object PhoneInnerTubeResolver {
         client: InnerTubeClient,
         videoId: String,
         hl: String = "ko",
-        gl: String = "KR"
+        gl: String = "KR",
+        signatureTimestamp: Int? = null
     ): String {
         val clientJson = JSONObject()
             .put("clientName", client.clientName)
             .put("clientVersion", client.clientVersion)
             .put("hl", hl)
             .put("gl", gl)
-        return JSONObject()
+        val root = JSONObject()
             .put("context", JSONObject().put("client", clientJson))
             .put("videoId", videoId)
             .put("contentCheckOk", true)
             .put("racyCheckOk", true)
-            .toString()
+        if (signatureTimestamp != null && signatureTimestamp > 0) {
+            root.put(
+                "playbackContext",
+                JSONObject().put(
+                    "contentPlaybackContext",
+                    JSONObject()
+                        .put("html5Preference", "HTML5_PREF_WANTS")
+                        .put("signatureTimestamp", signatureTimestamp)
+                )
+            )
+        }
+        return root.toString()
     }
 
     // ---------------------------------------------------------------- 해석
@@ -443,7 +455,8 @@ object PhoneInnerTubeResolver {
         val connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val headers = buildClientHeaders(client, cookie, sapisid, nowSec)
-        val body = buildRequestBody(client, videoId)
+        val sts = if (client.clientName == "WEB_CREATOR" && decipher === EjsWebViewCipherDecipher) EjsWebViewCipherDecipher.currentSignatureTimestamp() else null
+        val body = buildRequestBody(client, videoId, signatureTimestamp = sts)
         val result = try {
             fetcher.post(PLAYER_URL, headers, body, connectTimeout, readTimeout)
         } catch (_: SocketTimeoutException) {
