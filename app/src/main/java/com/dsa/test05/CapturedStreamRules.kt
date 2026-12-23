@@ -95,7 +95,9 @@ data class PlaybackDiagnostics(
     /** 다음 영상 프리페치 캐시 히트 여부 토큰: HIT / MISS / none(사용 안 함). */
     val prefetch: String = "none",
     /** Stage -1(폰 직접 인증 InnerTube) 결과 토큰: OK_1080p_480ms / CIPHER_ONLY_390ms / TIMEOUT_4500ms / NO_COOKIE / none. */
-    val phoneIT: String = "none"
+    val phoneIT: String = "none",
+    /** loadCurrentVideo() 부터 첫 ExoPlayer STATE_READY 까지 걸린 시간(ms). */
+    val startupMs: Long = 0L
 ) {
     fun toShortLog(): String {
         val safeId = CapturedStreamRules.sanitizeVideoId(id)
@@ -113,13 +115,14 @@ data class PlaybackDiagnostics(
         val safePlayerHost = CapturedStreamRules.normalizePlayerHost(playerHost)
         val safePrefetch = FastStartupRules.normalizePrefetchToken(prefetch)
         val safePhoneIT = PhoneInnerTubeResolver.normalizeDiagToken(phoneIT)
+        val safeStartupMs = startupMs.coerceAtLeast(0L)
         val itags = capturedItags.distinct().take(16).joinToString(",")
         return "id=$safeId stage=$safeStage status=$safeStatus cipherCount=$cipherCount " +
             "maxAvailHeight=$maxAvailHeight capturedItags=$itags sabrSeen=$sabrSeen error=$safeError " +
             "extractAttempt=$safeAttempt pageUrlHost=$safeHost extractFound=$extractFound " +
             "videoPlayState=$safePlay captureCount=$safeCaptures webCaptureCount=$safeWeb " +
             "swCaptureCount=$safeSw perfCaptureCount=$safePerf swSupported=$swSupported " +
-            "resEntryCount=$safeRes playerHost=$safePlayerHost prefetch=$safePrefetch phoneIT=$safePhoneIT"
+            "resEntryCount=$safeRes playerHost=$safePlayerHost prefetch=$safePrefetch phoneIT=$safePhoneIT startupMs=$safeStartupMs"
     }
 }
 

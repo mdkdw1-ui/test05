@@ -7,6 +7,12 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 폰 직접 인증 InnerTube 호출을 단위 테스트에서 대체할 수 있게 분리한 함수형 인터페이스.
@@ -101,8 +107,8 @@ object PhoneInnerTubeResolver {
     const val TV_CLIENT_VERSION = "7.20250312.16.00"
 
     const val CONNECT_TIMEOUT_MS = 2_000
-    const val READ_TIMEOUT_MS = 3_000
-    const val TOTAL_BUDGET_MS = 4_500L
+    const val READ_TIMEOUT_MS = 2_500
+    const val TOTAL_BUDGET_MS = 3_500L
 
     /** 이 아래(360p 등) 화질만 평문이면 채택하지 않고 기존 경로로 내려갑니다. */
     const val MIN_HD_HEIGHT = 720
@@ -251,7 +257,8 @@ object PhoneInnerTubeResolver {
         preferHeight: Int? = null,
         nowSec: Long = System.currentTimeMillis() / 1000L,
         fetcher: PhoneInnerTubeFetcher = UrlConnectionPhoneInnerTubePoster,
-        clock: () -> Long = { System.currentTimeMillis() }
+        clock: () -> Long = { System.currentTimeMillis() },
+        parallel: Boolean = (fetcher === UrlConnectionPhoneInnerTubePoster)
     ): PhoneInnerTubeOutcome {
         val startMs = clock()
         val id = videoId.trim()
@@ -262,6 +269,9 @@ object PhoneInnerTubeResolver {
         val sapisid = extractSapisid(cookie)
         if (cookie.isEmpty() || sapisid == null) {
             return PhoneInnerTubeOutcome.Failure(STATUS_NO_COOKIE, elapsed(startMs, clock()))
+        }
+        if (parallel && CLIENTS.size > 1) {
+            return resolveParallel(id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs)
         }
 
         var lastFailure: PhoneInnerTubeOutcome.Failure? = null
@@ -274,41 +284,109 @@ object PhoneInnerTubeResolver {
                     client = client.clientName
                 )
             }
-            val connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remaining).toInt().coerceAtLeast(1)
-            val readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remaining).toInt().coerceAtLeast(1)
-            val headers = buildClientHeaders(client, cookie, sapisid, nowSec)
-            val body = buildRequestBody(client, id)
-            val result = try {
-                fetcher.post(PLAYER_URL, headers, body, connectTimeout, readTimeout)
-            } catch (_: SocketTimeoutException) {
-                ServerHttpResult(timedOut = true)
-            } catch (_: IOException) {
-                ServerHttpResult(ioError = true)
-            } catch (_: Exception) {
-                ServerHttpResult(ioError = true)
-            }
-            val elapsedNow = elapsed(startMs, clock())
-            if (result.timedOut) {
-                return PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsedNow, client = client.clientName)
-            }
-            if (result.ioError) {
-                lastFailure = PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedNow, client = client.clientName)
-                continue
-            }
-            if (result.statusCode !in 200..299) {
-                lastFailure = PhoneInnerTubeOutcome.Failure(
-                    STATUS_HTTP_ERR,
-                    elapsedNow,
-                    httpStatus = result.statusCode,
-                    client = client.clientName
-                )
-                continue
-            }
-            val evaluated = evaluateResponse(result.body, preferHeight, elapsedNow, client)
-            if (evaluated is PhoneInnerTubeOutcome.Success) return evaluated
-            lastFailure = evaluated as PhoneInnerTubeOutcome.Failure
+            val outcome = fetchSingleClient(client, id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining)
+            if (outcome is PhoneInnerTubeOutcome.Success) return outcome
+            val failure = outcome as PhoneInnerTubeOutcome.Failure
+            if (failure.status == STATUS_TIMEOUT) return failure
+            lastFailure = failure
         }
         return lastFailure ?: PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsed(startMs, clock()))
+    }
+
+    private fun resolveParallel(
+        videoId: String,
+        cookie: String,
+        sapisid: String,
+        preferHeight: Int?,
+        nowSec: Long,
+        fetcher: PhoneInnerTubeFetcher,
+        clock: () -> Long,
+        startMs: Long
+    ): PhoneInnerTubeOutcome {
+        val winner = AtomicReference<PhoneInnerTubeOutcome.Success?>(null)
+        val failures = ConcurrentLinkedQueue<PhoneInnerTubeOutcome.Failure>()
+        val remainingTasks = AtomicInteger(CLIENTS.size)
+        val done = CountDownLatch(1)
+        val seq = AtomicInteger(0)
+        val executor = Executors.newFixedThreadPool(CLIENTS.size) { r ->
+            Thread(r, "phone-it-${seq.incrementAndGet()}").apply { isDaemon = true }
+        }
+        try {
+            for (client in CLIENTS) {
+                executor.execute {
+                    try {
+                        val remaining = TOTAL_BUDGET_MS - elapsed(startMs, clock())
+                        if (remaining <= 0L || winner.get() != null) {
+                            failures.add(PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()), client = client.clientName))
+                            return@execute
+                        }
+                        val outcome = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining)
+                        if (outcome is PhoneInnerTubeOutcome.Success) {
+                            if (winner.compareAndSet(null, outcome)) done.countDown()
+                        } else {
+                            failures.add(outcome as PhoneInnerTubeOutcome.Failure)
+                        }
+                    } catch (_: Exception) {
+                        failures.add(PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsed(startMs, clock()), client = client.clientName))
+                    } finally {
+                        if (remainingTasks.decrementAndGet() == 0) done.countDown()
+                    }
+                }
+            }
+            val waitMs = (TOTAL_BUDGET_MS - elapsed(startMs, clock())).coerceAtLeast(1L)
+            try {
+                done.await(waitMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+        winner.get()?.let { return it }
+        return failures.lastOrNull() ?: PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()))
+    }
+
+    private fun fetchSingleClient(
+        client: InnerTubeClient,
+        videoId: String,
+        cookie: String,
+        sapisid: String,
+        preferHeight: Int?,
+        nowSec: Long,
+        fetcher: PhoneInnerTubeFetcher,
+        clock: () -> Long,
+        startMs: Long,
+        remainingMs: Long
+    ): PhoneInnerTubeOutcome {
+        val connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
+        val readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
+        val headers = buildClientHeaders(client, cookie, sapisid, nowSec)
+        val body = buildRequestBody(client, videoId)
+        val result = try {
+            fetcher.post(PLAYER_URL, headers, body, connectTimeout, readTimeout)
+        } catch (_: SocketTimeoutException) {
+            ServerHttpResult(timedOut = true)
+        } catch (_: IOException) {
+            ServerHttpResult(ioError = true)
+        } catch (_: Exception) {
+            ServerHttpResult(ioError = true)
+        }
+        val elapsedNow = elapsed(startMs, clock())
+        if (result.timedOut) {
+            return PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsedNow, client = client.clientName)
+        }
+        if (result.ioError) {
+            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedNow, client = client.clientName)
+        }
+        if (result.statusCode !in 200..299) {
+            return PhoneInnerTubeOutcome.Failure(
+                STATUS_HTTP_ERR,
+                elapsedNow,
+                httpStatus = result.statusCode,
+                client = client.clientName
+            )
+        }
+        return evaluateResponse(result.body, preferHeight, elapsedNow, client)
     }
 
     /**

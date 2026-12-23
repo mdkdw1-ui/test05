@@ -157,6 +157,8 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var currentSpeed = 1.0f
     private var controlsVisible = true
     private var firstReadyForLoad = false
+    private var loadStartedAtMs = 0L
+    private var startupMeasured = false
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -199,7 +201,7 @@ class VideoPlayerActivity : AppCompatActivity() {
 
         readIntent()
         setupPlayer()
-        setupExtractorWebView()
+        // 빠른 첫 프레임: WebView/ServiceWorker 는 Stage 1 진입 시 지연 생성합니다.
 
         btnCenterPlay.visibility = View.GONE
         btnQuality.text = "자동"
@@ -362,6 +364,11 @@ class VideoPlayerActivity : AppCompatActivity() {
                 when (playbackState) {
                     Player.STATE_READY -> {
                         loadingOverlay.visibility = View.GONE
+                        if (!startupMeasured && loadStartedAtMs > 0L) {
+                            startupMeasured = true
+                            val ms = (SystemClock.elapsedRealtime() - loadStartedAtMs).coerceAtLeast(0L)
+                            diagnostics = diagnostics.copy(startupMs = ms)
+                        }
                         firstReadyForLoad = true
                         updatePlayUi()
                     }
@@ -602,7 +609,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                 val token = extractToken
                 handler.postDelayed({
                     if (!destroyed && token == extractToken && awaitingExtraction) pollExtraction(token)
-                }, 450L)
+                }, 150L)
             }
 
             override fun onReceivedError(
@@ -689,6 +696,8 @@ class VideoPlayerActivity : AppCompatActivity() {
         parsedJson = null
         currentSelection = null
         firstReadyForLoad = false
+        loadStartedAtMs = SystemClock.elapsedRealtime()
+        startupMeasured = false
         playerErrorRetried = false
         stage0PlaybackFailed = false
         phonePlaybackFailed = false
@@ -797,11 +806,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         val token = phoneItToken
         awaitingPhoneIt = true
         if (!qualitySwitch) diagnostics = diagnostics.copy(stage = "-1", status = "", error = "")
-        val cookie = try {
-            CookieManager.getInstance().getCookie(PhoneInnerTubeResolver.ORIGIN).orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
+        val cookie = readYouTubeCookieHeader()
         if (cookie.isBlank()) {
             awaitingPhoneIt = false
             onPhoneInnerTubeResult(
@@ -1000,8 +1005,34 @@ class VideoPlayerActivity : AppCompatActivity() {
         stage0Token++
     }
 
+    private fun ensureExtractorWebView(): WebView? {
+        extractWebView?.let { return it }
+        if (destroyed) return null
+        return try {
+            setupExtractorWebView()
+            extractWebView
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readYouTubeCookieHeader(): String {
+        val cm = try {
+            CookieManager.getInstance()
+        } catch (_: Exception) {
+            return ""
+        }
+        val raw = linkedMapOf<String, String?>()
+        for (u in listOf("https://www.youtube.com", "https://m.youtube.com", "https://youtube.com")) {
+            raw[u] = try { cm.getCookie(u) } catch (_: Exception) { null }
+        }
+        return NetscapeCookieFormatter.merge(raw)
+            .filter { it.domain == NetscapeCookieFormatter.DOMAIN_YOUTUBE && it.value.isNotEmpty() }
+            .joinToString("; ") { "${it.name}=${it.value}" }
+    }
+
     private fun startExtraction(attempt: Int) {
-        val wv = extractWebView ?: return
+        val wv = ensureExtractorWebView() ?: return
         if (destroyed) return
         extractionAttempt = attempt
         extractToken++
@@ -1336,7 +1367,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         refreshVideoPlayState()
-        scheduleStage2Tick(token, 60L)
+        scheduleStage2Tick(token, 20L)
     }
 
     private fun scheduleStage2Tick(token: Int, delayMs: Long = STAGE2_TICK_MS) {
@@ -1424,11 +1455,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         loadingText.text = "고화질 재생 준비 중…"
         loadingOverlay.visibility = View.VISIBLE
 
-        val cookie = try {
-            CookieManager.getInstance().getCookie("https://www.youtube.com").orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
+        val cookie = readYouTubeCookieHeader()
         val captured = when (selection.source) {
             StreamSource.CAPTURED -> synchronized(captureLock) { HashMap(capturedHeaders) }
             StreamSource.SERVER -> selection.httpHeaders
@@ -1444,8 +1471,8 @@ class VideoPlayerActivity : AppCompatActivity() {
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
+            .setConnectTimeoutMs(5_000)
+            .setReadTimeoutMs(12_000)
             .setDefaultRequestProperties(headers)
         val sourceFactory = DefaultMediaSourceFactory(httpFactory)
 
@@ -1504,23 +1531,38 @@ class VideoPlayerActivity : AppCompatActivity() {
      * [StreamPrefetchCache] 에 저장합니다. 실패는 완전 무시하고 토스트·진단에도 남기지 않습니다.
      */
     private fun maybePrefetchNextVideo() {
-        if (!FastStartupRules.isBackgroundPrefetchAllowed()) return
         if (destroyed) return
         val nextId = FastStartupRules.nextVideoId(playlistIds, playlistIndex)
         if (nextId.isEmpty()) return
-        val cfg = ServerResolverStore(this).load()
-        if (!ServerResolverRules.isActive(cfg)) return
         val maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT
         if (StreamPrefetchCache.containsFresh(nextId, maxHeight, System.currentTimeMillis())) return
+
+        val phoneAllowed = FastStartupRules.isPhonePrefetchAllowed()
+        val serverAllowed = FastStartupRules.isBackgroundPrefetchAllowed()
+        if (!phoneAllowed && !serverAllowed) return
+
+        val cookie = if (phoneAllowed) readYouTubeCookieHeader() else ""
+        val cfg = if (serverAllowed) ServerResolverStore(this).load() else null
+        if (cookie.isBlank() && (cfg == null || !ServerResolverRules.isActive(cfg))) return
+
         synchronized(prefetchLock) {
             if (prefetchInFlightId == nextId) return
             prefetchInFlightId = nextId
         }
         Thread({
             try {
-                val outcome = PrivateResolveClient.resolve(cfg, nextId, maxHeight)
-                if (outcome is ServerResolveOutcome.Success) {
-                    StreamPrefetchCache.put(nextId, maxHeight, outcome, System.currentTimeMillis())
+                if (cookie.isNotBlank()) {
+                    val phoneOutcome = PhoneInnerTubeResolver.resolve(nextId, cookie)
+                    if (phoneOutcome is PhoneInnerTubeOutcome.Success) {
+                        StreamPrefetchCache.put(nextId, maxHeight, phoneOutcome.toServerSuccess(), System.currentTimeMillis())
+                        return@Thread
+                    }
+                }
+                if (cfg != null && ServerResolverRules.isActive(cfg)) {
+                    val outcome = PrivateResolveClient.resolve(cfg, nextId, maxHeight)
+                    if (outcome is ServerResolveOutcome.Success) {
+                        StreamPrefetchCache.put(nextId, maxHeight, outcome, System.currentTimeMillis())
+                    }
                 }
             } catch (_: Exception) {
                 // 프리페치 실패는 재생 흐름에 영향을 주지 않습니다.
@@ -1977,18 +2019,18 @@ class VideoPlayerActivity : AppCompatActivity() {
         private const val AUTO_HIDE_MS = 3500L
         private const val SEEK_STEP_MS = 10_000L
         private const val EXTRACTION_TIMEOUT_MS = 12_000L
-        private const val POLL_INTERVAL_MS = 400L
-        private const val MAX_EXTRACT_POLLS = 12
+        private const val POLL_INTERVAL_MS = 200L
+        private const val MAX_EXTRACT_POLLS = 20
         private const val FALLBACK_DELAY_MS = 800L
         private const val QUALITY_AUTO_ID = 1
         private const val QUALITY_OPTION_BASE = 100
         private const val STATE_INDEX = "state_playlist_index"
 
         // Stage 2(HD 가로채기) 타이밍/한도
-        private const val STAGE2_TICK_MS = 450L
+        private const val STAGE2_TICK_MS = 250L
         private const val STAGE2_HARD_TIMEOUT_MS = 12_000L
         private const val STAGE2_UPGRADE_WAIT_MS = 5_000L
-        private const val STAGE2_SETTLE_MS = 500L
+        private const val STAGE2_SETTLE_MS = 200L
         private const val PRE_CAPTURE_LIMIT = 24
 
         /**
