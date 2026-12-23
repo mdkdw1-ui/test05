@@ -284,7 +284,7 @@ object PhoneInnerTubeResolver {
         }
 
         var lastFailure: PhoneInnerTubeOutcome.Failure? = null
-        for (client in if (parallel) RESOLVE_CLIENTS else CLIENTS) {
+        for (client in if (fetcher === UrlConnectionPhoneInnerTubePoster) RESOLVE_CLIENTS else CLIENTS) {
             val remaining = TOTAL_BUDGET_MS - elapsed(startMs, clock())
             if (remaining <= 0L) {
                 return lastFailure ?: PhoneInnerTubeOutcome.Failure(
