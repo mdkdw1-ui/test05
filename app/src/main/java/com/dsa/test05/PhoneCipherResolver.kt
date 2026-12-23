@@ -26,6 +26,8 @@ interface PhoneCipherDecipher {
  * 쿠키·토큰·스트림 URL 은 로그·진단·토스트에 절대 남기지 않습니다.
  */
 object NewPipeCipherDecipher : PhoneCipherDecipher {
+    private const val SEED_VIDEO_ID = "jNQXAC9IVRw"
+
 
     @Volatile
     private var initialized = false
@@ -42,12 +44,12 @@ object NewPipeCipherDecipher : PhoneCipherDecipher {
 
     override fun deobfuscateSignature(videoId: String, obfuscatedSig: String): String {
         ensureInitialized()
-        return YoutubeJavaScriptPlayerManager.deobfuscateSignature(videoId, obfuscatedSig)
+        return YoutubeJavaScriptPlayerManager.deobfuscateSignature(SEED_VIDEO_ID, obfuscatedSig)
     }
 
     override fun deobfuscateThrottling(videoId: String, url: String): String {
         ensureInitialized()
-        return YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(videoId, url)
+        return YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(SEED_VIDEO_ID, url)
     }
 }
 

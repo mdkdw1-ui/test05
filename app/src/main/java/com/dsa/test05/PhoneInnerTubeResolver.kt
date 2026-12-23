@@ -107,6 +107,7 @@ object PhoneInnerTubeResolver {
 
     const val WEB_CLIENT_VERSION = "2.20250312.01.00"
     const val TV_CLIENT_VERSION = "7.20250312.16.00"
+    const val WEB_CREATOR_CLIENT_VERSION = "1.20250312.01.00"
 
     const val CONNECT_TIMEOUT_MS = 2_000
     const val READ_TIMEOUT_MS = 2_500
@@ -141,6 +142,11 @@ object PhoneInnerTubeResolver {
         InnerTubeClient("MWEB", WEB_CLIENT_VERSION, "2", UA_MOBILE),
         InnerTubeClient("TVHTML5", TV_CLIENT_VERSION, "7", UA_TV)
     )
+
+    private val WEB_CREATOR_CLIENT = InnerTubeClient(
+        "WEB_CREATOR", WEB_CREATOR_CLIENT_VERSION, "62", UA_DESKTOP
+    )
+    private val RESOLVE_CLIENTS: List<InnerTubeClient> = listOf(WEB_CREATOR_CLIENT) + CLIENTS
 
     private const val HEX = "0123456789abcdef"
     private val KNOWN_DIAG_STATUSES = listOf(
@@ -219,7 +225,7 @@ object PhoneInnerTubeResolver {
         headers["X-YouTube-Client-Version"] = client.clientVersion
         headers["Origin"] = ORIGIN
         headers["Referer"] = REFERER
-        if (client.clientName == "WEB") headers["X-Origin"] = ORIGIN
+        if (client.clientName == "WEB" || client.clientName == "WEB_CREATOR") headers["X-Origin"] = ORIGIN
         return headers
     }
 
@@ -278,7 +284,7 @@ object PhoneInnerTubeResolver {
         }
 
         var lastFailure: PhoneInnerTubeOutcome.Failure? = null
-        for (client in CLIENTS) {
+        for (client in if (parallel) RESOLVE_CLIENTS else CLIENTS) {
             val remaining = TOTAL_BUDGET_MS - elapsed(startMs, clock())
             if (remaining <= 0L) {
                 return lastFailure ?: PhoneInnerTubeOutcome.Failure(
@@ -326,7 +332,7 @@ object PhoneInnerTubeResolver {
             Thread(r, "phone-it-${seq.incrementAndGet()}").apply { isDaemon = true }
         }
         try {
-            for (client in CLIENTS) {
+            for (client in if (parallel) RESOLVE_CLIENTS else CLIENTS) {
                 executor.execute {
                     try {
                         val remaining = TOTAL_BUDGET_MS - elapsed(startMs, clock())
@@ -361,9 +367,10 @@ object PhoneInnerTubeResolver {
         if (decipher != null && cipherCandidates.isNotEmpty()) {
             val ordered = cipherCandidates.sortedBy { c ->
                 when (c.second.clientName) {
-                    "TVHTML5" -> 0
-                    "WEB" -> 1
-                    "MWEB" -> 2
+                    "WEB_CREATOR" -> 0
+                    "TVHTML5" -> 1
+                    "WEB" -> 2
+                    "MWEB" -> 3
                     else -> 3
                 }
             }
