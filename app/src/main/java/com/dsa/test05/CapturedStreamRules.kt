@@ -91,7 +91,9 @@ data class PlaybackDiagnostics(
     /** performance.getEntriesByType('resource') 총 항목 수(숫자만). */
     val resEntryCount: Int = 0,
     /** player_response / movie_player 에서 본 실제 요청 호스트 토큰: googlevideo / other / none. */
-    val playerHost: String = "none"
+    val playerHost: String = "none",
+    /** 다음 영상 프리페치 캐시 히트 여부 토큰: HIT / MISS / none(사용 안 함). */
+    val prefetch: String = "none"
 ) {
     fun toShortLog(): String {
         val safeId = CapturedStreamRules.sanitizeVideoId(id)
@@ -107,13 +109,14 @@ data class PlaybackDiagnostics(
         val safePerf = perfCaptureCount.coerceAtLeast(0)
         val safeRes = resEntryCount.coerceAtLeast(0)
         val safePlayerHost = CapturedStreamRules.normalizePlayerHost(playerHost)
+        val safePrefetch = FastStartupRules.normalizePrefetchToken(prefetch)
         val itags = capturedItags.distinct().take(16).joinToString(",")
         return "id=$safeId stage=$safeStage status=$safeStatus cipherCount=$cipherCount " +
             "maxAvailHeight=$maxAvailHeight capturedItags=$itags sabrSeen=$sabrSeen error=$safeError " +
             "extractAttempt=$safeAttempt pageUrlHost=$safeHost extractFound=$extractFound " +
             "videoPlayState=$safePlay captureCount=$safeCaptures webCaptureCount=$safeWeb " +
             "swCaptureCount=$safeSw perfCaptureCount=$safePerf swSupported=$swSupported " +
-            "resEntryCount=$safeRes playerHost=$safePlayerHost"
+            "resEntryCount=$safeRes playerHost=$safePlayerHost prefetch=$safePrefetch"
     }
 }
 

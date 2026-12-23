@@ -77,6 +77,16 @@ data class CookieUploadResult(
 )
 
 /**
+ * 목록 진입 프리페치 `POST /private-prefetch` 결과(조용한 실패 무시용).
+ * [status] 는 진단에 넣어도 안전한 고정 코드만 가지며 서버 주소·토큰·영상 목록은 담지 않습니다.
+ */
+data class PrefetchOutcome(
+    val queued: Boolean,
+    val status: String,
+    val requested: Int = 0
+)
+
+/**
  * myapi `GET /private-resolve?video_id=<11자>&max_height=<높이>` Stage 0 클라이언트.
  *
  * - 요청: `X-API-Key: {token}`, connect 8초 / read 65초 (서버 60초 타임아웃 + 5초 여유)
@@ -93,6 +103,8 @@ object PrivateResolveClient {
     const val TEST_READ_TIMEOUT_MS = 8_000
     const val UPLOAD_CONNECT_TIMEOUT_MS = 8_000
     const val UPLOAD_READ_TIMEOUT_MS = 15_000
+    const val PREFETCH_CONNECT_TIMEOUT_MS = 5_000
+    const val PREFETCH_READ_TIMEOUT_MS = 5_000
 
     const val STATUS_OK = "SERVER_OK"
     const val STATUS_401 = "SERVER_401"
@@ -105,6 +117,12 @@ object PrivateResolveClient {
     const val STATUS_COOKIE_MISSING_AUTH = "COOKIE_MISSING_AUTH"
     const val STATUS_COOKIE_INVALID = "COOKIE_INVALID"
     const val STATUS_COOKIE_TOO_LARGE = "COOKIE_TOO_LARGE"
+    const val STATUS_PREFETCH_QUEUED = "PREFETCH_QUEUED"
+    const val STATUS_PREFETCH_404 = "PREFETCH_404"
+    const val STATUS_PREFETCH_TIMEOUT = "PREFETCH_TIMEOUT"
+    const val STATUS_PREFETCH_DISABLED = "PREFETCH_DISABLED"
+    const val STATUS_PREFETCH_ERROR = "PREFETCH_ERROR"
+    const val STATUS_PREFETCH_SKIPPED = "PREFETCH_SKIPPED"
 
     const val HEADER_CONTENT_TYPE = "Content-Type"
     const val CONTENT_TYPE_JSON_UTF8 = "application/json; charset=utf-8"
@@ -429,6 +447,81 @@ object PrivateResolveClient {
         return CookieUploadResult(false, STATUS_ERROR, "서버 응답 오류 ($statusCode)")
     }
 
+    // ---------------------------------------------------------------- 목록 프리페치
+
+    /**
+     * 목록 진입 시 서버 캐시를 미리 데우는 `POST /private-prefetch` (블로킹 — 백그라운드 스레드에서 호출).
+     *
+     * - 요청: `X-API-Key: {token}`, `Content-Type: application/json; charset=utf-8`,
+     *   본문 `{"video_ids": [..], "videoIds": [..], "max_height": 2160}`
+     * - 실패(구버전 404 · 401 · 503 · 타임아웃 · 네트워크 오류 · 손상 응답)는 모두 예외 없이
+     *   조용히 무시할 수 있는 고정 상태 코드로만 돌려줍니다.
+     * - 반환값에는 서버 주소·토큰·영상 목록이 들어가지 않습니다.
+     */
+    fun prefetch(
+        config: ServerResolverConfig,
+        videoIds: List<String>,
+        maxHeight: Int = ServerResolverRules.DEFAULT_MAX_HEIGHT,
+        poster: ServerHttpPoster = UrlConnectionServerPoster
+    ): PrefetchOutcome {
+        if (!ServerResolverRules.isActive(config)) {
+            return PrefetchOutcome(false, STATUS_PREFETCH_SKIPPED)
+        }
+        val url = ServerResolverRules.buildPrefetchUrl(config.baseUrl)
+            ?: return PrefetchOutcome(false, STATUS_PREFETCH_SKIPPED)
+        val body = ServerResolverRules.buildPrefetchBody(videoIds, maxHeight)
+            ?: return PrefetchOutcome(false, STATUS_PREFETCH_SKIPPED)
+        val token = ServerResolverRules.normalizeToken(config.apiToken)
+        val headers = mapOf(
+            ServerResolverRules.HEADER_API_KEY to token,
+            HEADER_CONTENT_TYPE to CONTENT_TYPE_JSON_UTF8
+        )
+        val requested = videoIds.map { it.trim() }
+            .filter { YouTubeParser.isValidVideoId(it) }
+            .distinct()
+            .take(ServerResolverRules.MAX_PREFETCH_IDS)
+            .size
+        return try {
+            val result = poster.post(url, headers, body, PREFETCH_CONNECT_TIMEOUT_MS, PREFETCH_READ_TIMEOUT_MS)
+            interpretPrefetchResponse(
+                result.statusCode,
+                result.timedOut,
+                result.ioError,
+                result.body,
+                requested
+            )
+        } catch (_: SocketTimeoutException) {
+            PrefetchOutcome(false, STATUS_PREFETCH_TIMEOUT, requested)
+        } catch (_: Exception) {
+            PrefetchOutcome(false, STATUS_PREFETCH_ERROR, requested)
+        }
+    }
+
+    /** `POST /private-prefetch` HTTP 응답 해석(순수 로직). 실패는 모두 queued=false 로 조용히 돌려줍니다. */
+    fun interpretPrefetchResponse(
+        statusCode: Int,
+        timedOut: Boolean = false,
+        ioError: Boolean = false,
+        body: String? = null,
+        requested: Int = 0
+    ): PrefetchOutcome {
+        if (timedOut) return PrefetchOutcome(false, STATUS_PREFETCH_TIMEOUT, requested)
+        if (ioError) return PrefetchOutcome(false, STATUS_PREFETCH_ERROR, requested)
+        if (statusCode == 404) return PrefetchOutcome(false, STATUS_PREFETCH_404, requested)
+        if (statusCode == 401 || statusCode == 403) return PrefetchOutcome(false, STATUS_401, requested)
+        if (statusCode == 503) return PrefetchOutcome(false, STATUS_PREFETCH_DISABLED, requested)
+        if (statusCode !in 200..299) return PrefetchOutcome(false, STATUS_PREFETCH_ERROR, requested)
+        val root = try {
+            JSONObject(body.orEmpty())
+        } catch (_: Exception) {
+            null
+        }
+        // 200 HTML 등 구버전/프록시 응답처럼 ok:true 가 아니면 조용히 실패로 처리합니다.
+        val ok = root?.optBoolean("ok", false) ?: false
+        return if (ok) PrefetchOutcome(true, STATUS_PREFETCH_QUEUED, requested)
+        else PrefetchOutcome(false, STATUS_PREFETCH_ERROR, requested)
+    }
+
     private fun safeStreamUrl(raw: String?): String? {
         val url = raw?.trim().orEmpty()
         if (url.isEmpty() || url.length > MAX_STREAM_URL_LEN) return null
@@ -484,7 +577,7 @@ object UrlConnectionServerFetcher : ServerHttpFetcher {
                 instanceFollowRedirects = true
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "test05-android/1.18")
+                setRequestProperty("User-Agent", "test05-android/1.20")
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
             conn = c
@@ -545,7 +638,7 @@ object UrlConnectionServerPoster : ServerHttpPoster {
                 doOutput = true
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "test05-android/1.18")
+                setRequestProperty("User-Agent", "test05-android/1.20")
                 setRequestProperty(PrivateResolveClient.HEADER_CONTENT_TYPE, PrivateResolveClient.CONTENT_TYPE_JSON_UTF8)
                 for ((k, v) in headers) setRequestProperty(k, v)
             }

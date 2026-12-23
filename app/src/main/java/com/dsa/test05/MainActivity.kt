@@ -104,6 +104,8 @@ class MainActivity : AppCompatActivity() {
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var pendingSearch: Runnable? = null
+    /** 목록 진입 시 서버 /private-prefetch 를 이 Activity 에서 한 번만 보내도록 합니다. */
+    private var listServerPrefetchDone = false
 
     private data class PendingShared(val url: String, val videoId: String, val title: String)
 
@@ -523,6 +525,31 @@ class MainActivity : AppCompatActivity() {
         recycler.visibility = if (isEmpty) View.GONE else View.VISIBLE
         if (isEmpty) updateEmptyState()
         refreshSelectionCount()
+        maybePrefetchTopVideos()
+    }
+
+    /**
+     * v1.20: 목록에 영상이 보이면 서버 설정이 켜져 있을 때만 최근/상위 최대 3개 영상 ID 로
+     * `POST /private-prefetch` 를 백그라운드에서 조용히 1회 호출해 서버 캐시를 미리 데웁니다.
+     * 구버전 서버(404)·오프라인·타임아웃·오류는 모두 완전 무시하며 토스트·진단에 남기지 않습니다.
+     */
+    private fun maybePrefetchTopVideos() {
+        if (listServerPrefetchDone) return
+        val cfg = ServerResolverStore(this).load()
+        if (!ServerResolverRules.isActive(cfg)) return
+        val ids = FastStartupRules.topVideoIds(
+            displayedVideos.map { it.videoId },
+            FastStartupRules.PREFETCH_MAX_VIDEOS
+        )
+        if (ids.isEmpty()) return
+        listServerPrefetchDone = true
+        Thread({
+            try {
+                PrivateResolveClient.prefetch(cfg, ids)
+            } catch (_: Exception) {
+                // 조용히 무시: 프리페치 실패는 목록·재생 흐름에 영향을 주지 않습니다.
+            }
+        }, "list-prefetch").start()
     }
 
     private fun updateEmptyState() {

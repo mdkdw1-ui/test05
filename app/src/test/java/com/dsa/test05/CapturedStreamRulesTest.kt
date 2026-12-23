@@ -472,21 +472,22 @@ class CapturedStreamRulesTest {
             perfCaptureCount = 2,
             swSupported = true,
             resEntryCount = 10,
-            playerHost = "googlevideo"
+            playerHost = "googlevideo",
+            prefetch = "HIT"
         ).toShortLog()
 
         val expectedPrefix = "id=dQw4w9WgXcQ stage=2 status=SABR_ONLY cipherCount=14 " +
             "maxAvailHeight=1080 capturedItags=137,140 sabrSeen=true error=ERROR_CODE_IO_BAD_HTTP_STATUS " +
             "extractAttempt=2 pageUrlHost=m extractFound=true videoPlayState=playing captureCount=5 " +
             "webCaptureCount=1 swCaptureCount=2 perfCaptureCount=2 swSupported=true " +
-            "resEntryCount=10 playerHost=googlevideo"
+            "resEntryCount=10 playerHost=googlevideo prefetch=HIT"
         assertEquals(expectedPrefix, log)
 
         val keys = listOf(
             "id=", "stage=", "status=", "cipherCount=", "maxAvailHeight=", "capturedItags=",
             "sabrSeen=", "error=", "extractAttempt=", "pageUrlHost=", "extractFound=",
             "videoPlayState=", "captureCount=", "webCaptureCount=", "swCaptureCount=",
-            "perfCaptureCount=", "swSupported=", "resEntryCount=", "playerHost="
+            "perfCaptureCount=", "swSupported=", "resEntryCount=", "playerHost=", "prefetch="
         )
         keys.forEach { assertTrue("missing $it", log.contains(it)) }
 
@@ -510,7 +511,8 @@ class CapturedStreamRulesTest {
             swCaptureCount = -2,
             perfCaptureCount = -3,
             resEntryCount = -4,
-            playerHost = "https://evil.com/videoplayback?sig=SECRET&Cookie=1"
+            playerHost = "https://evil.com/videoplayback?sig=SECRET&Cookie=1",
+            prefetch = "HIT;Cookie=1 https://evil.com"
         ).toShortLog()
         assertFalse(log.contains("://"))
         assertFalse(log.contains("sig="))
@@ -526,6 +528,7 @@ class CapturedStreamRulesTest {
         assertTrue(log.contains("perfCaptureCount=0"))
         assertTrue(log.contains("resEntryCount=0"))
         assertTrue(log.contains("playerHost=none"))
+        assertTrue(log.contains("prefetch=none"))
     }
 
     @Test
@@ -542,6 +545,7 @@ class CapturedStreamRulesTest {
         assertTrue(log.contains("swSupported=false"))
         assertTrue(log.contains("resEntryCount=0"))
         assertTrue(log.contains("playerHost=none"))
+        assertTrue(log.contains("prefetch=none"))
     }
 
     @Test

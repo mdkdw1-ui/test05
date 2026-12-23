@@ -199,4 +199,51 @@ class ServerResolverConfigTest {
         // 백업 JSON 계약은 여전히 버전 2
         assertNotNull(root.opt("folders"))
     }
+
+    // ---------------------------------------------------------------- 목록 프리페치 URL/본문
+
+    @Test
+    fun buildPrefetchUrlNormalizesBaseAndRejectsBadBase() {
+        assertEquals(
+            "https://example.com/private-prefetch",
+            ServerResolverRules.buildPrefetchUrl("https://example.com/")
+        )
+        assertEquals(
+            "http://example.com:8000/api/private-prefetch",
+            ServerResolverRules.buildPrefetchUrl("http://example.com:8000/api/")
+        )
+        assertNull(ServerResolverRules.buildPrefetchUrl(null))
+        assertNull(ServerResolverRules.buildPrefetchUrl(""))
+        assertNull(ServerResolverRules.buildPrefetchUrl("ftp://example.com"))
+        assertNull(ServerResolverRules.buildPrefetchUrl("https://example.com/?x=1"))
+        assertNull(ServerResolverRules.buildPrefetchUrl("not-a-url"))
+    }
+
+    @Test
+    fun buildPrefetchBodyKeepsValidIdsDedupedAndCapped() {
+        assertNull(ServerResolverRules.buildPrefetchBody(null))
+        assertNull(ServerResolverRules.buildPrefetchBody(emptyList()))
+        assertNull(ServerResolverRules.buildPrefetchBody(listOf("short", "bad id", "../x", "")))
+
+        val body = ServerResolverRules.buildPrefetchBody(
+            listOf("dQw4w9WgXcQ", "dQw4w9WgXcQ", "bad", "abc_-123XYZ", "  dQw4w9WgXcQ  "),
+            maxHeight = 1080
+        )
+        assertNotNull(body)
+        val root = JSONObject(body!!)
+        val arr = root.getJSONArray("video_ids")
+        assertEquals(2, arr.length())
+        assertEquals("dQw4w9WgXcQ", arr.getString(0))
+        assertEquals("abc_-123XYZ", arr.getString(1))
+        // 서버 필드명 호환 별칭도 같은 배열로 들어갑니다.
+        assertEquals(arr.toString(), root.getJSONArray("videoIds").toString())
+        assertEquals(1080, root.getInt("max_height"))
+
+        val many = (0 until 15).map { "videoID%04d".format(it) }
+        val capped = JSONObject(ServerResolverRules.buildPrefetchBody(many)!!)
+        assertEquals(ServerResolverRules.MAX_PREFETCH_IDS, capped.getJSONArray("video_ids").length())
+        assertEquals(2160, capped.getInt("max_height"))
+        // 11번째 이후 ID 는 잘립니다.
+        assertEquals("videoID0009", capped.getJSONArray("video_ids").getString(9))
+    }
 }

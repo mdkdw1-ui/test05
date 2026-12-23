@@ -46,6 +46,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -143,6 +144,10 @@ class VideoPlayerActivity : AppCompatActivity() {
     // Stage 0(서버 yt-dlp /private-resolve) 상태
     private var awaitingStage0 = false
     private var stage0Token = 0
+
+    // 다음 영상 프리페치 상태(백그라운드에서 다음 영상 1개를 미리 해석해 인메모리 캐시에 저장)
+    private val prefetchLock = Any()
+    private var prefetchInFlightId = ""
 
     private var currentSpeed = 1.0f
     private var controlsVisible = true
@@ -319,7 +324,20 @@ class VideoPlayerActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- ExoPlayer
 
     private fun setupPlayer() {
-        val exo = ExoPlayer.Builder(this).build().apply {
+        // v1.20: 스트림 URL 을 받자마자 첫 프레임이 뜨도록 초기 재생 버퍼를 가볍게 조정(myplay 스타일)
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                FastStartupRules.MIN_BUFFER_MS,
+                FastStartupRules.MAX_BUFFER_MS,
+                FastStartupRules.BUFFER_FOR_PLAYBACK_MS,
+                FastStartupRules.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+        val exo = ExoPlayer.Builder(this)
+            .setLoadControl(loadControl)
+            .build()
+            .apply {
             playWhenReady = true
             repeatMode = Player.REPEAT_MODE_OFF
             setAudioAttributes(
@@ -375,6 +393,8 @@ class VideoPlayerActivity : AppCompatActivity() {
                     // 서버가 해석한 googlevideo URL은 서버 IP에 묶여 폰에서 403(BAD_HTTP_STATUS)이 날 수 있습니다.
                     // 같은 URL 재시도 대신 폰 WebView 세션으로 다시 추출(Stage 1)해 폰 IP 기준 URL을 받습니다.
                     stage0PlaybackFailed = true
+                    // 실패한 스트림 URL 이 프리페치 캐시에 남아 다음 재생에서 또 쓰이지 않게 지웁니다.
+                    StreamPrefetchCache.invalidate(currentVideoId)
                     val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
                     if (pos > pendingStartMs) pendingStartMs = pos
                     currentSelection = null
@@ -669,7 +689,34 @@ class VideoPlayerActivity : AppCompatActivity() {
         }
         val serverConfig = ServerResolverStore(this).load()
         if (ServerResolverRules.isActive(serverConfig)) {
+            val nowMs = System.currentTimeMillis()
+            val cached = StreamPrefetchCache.get(
+                currentVideoId,
+                ServerResolverRules.DEFAULT_MAX_HEIGHT,
+                nowMs
+            )
+            if (cached != null) {
+                // v1.20: 프리페치 캐시 히트 → 서버 대기 없이 0.01초 즉시 ExoPlayer 재생!
+                diagnostics = diagnostics.copy(
+                    stage = "0",
+                    status = PrivateResolveClient.STATUS_OK,
+                    error = "",
+                    prefetch = "HIT",
+                    maxAvailHeight = cached.qualities.maxOfOrNull { it.height } ?: cached.height
+                )
+                loadingText.text = "즉시 재생 준비 중…"
+                onStage0Result(
+                    outcome = cached,
+                    qualitySwitch = false,
+                    keepPos = pendingStartMs,
+                    restorePlay = true,
+                    requestedMaxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
+                    fromCache = true
+                )
+                return
+            }
             // Stage 0: 서버(yt-dlp)가 비공개 영상도 HD/4K 로 즉시 해석합니다.
+            diagnostics = diagnostics.copy(prefetch = "MISS")
             loadingText.text = "서버 고화질 준비 중…"
             startStage0(
                 config = serverConfig,
@@ -711,7 +758,14 @@ class VideoPlayerActivity : AppCompatActivity() {
             handler.post {
                 if (destroyed || token != stage0Token || !awaitingStage0) return@post
                 awaitingStage0 = false
-                onStage0Result(outcome, qualitySwitch, keepPos, restorePlay)
+                onStage0Result(
+                    outcome = outcome,
+                    qualitySwitch = qualitySwitch,
+                    keepPos = keepPos,
+                    restorePlay = restorePlay,
+                    requestedMaxHeight = maxHeight,
+                    fromCache = false
+                )
             }
         }, "stage0-resolve").start()
     }
@@ -720,7 +774,9 @@ class VideoPlayerActivity : AppCompatActivity() {
         outcome: ServerResolveOutcome,
         qualitySwitch: Boolean,
         keepPos: Long,
-        restorePlay: Boolean
+        restorePlay: Boolean,
+        requestedMaxHeight: Int,
+        fromCache: Boolean = false
     ) {
         if (destroyed) return
         when (outcome) {
@@ -730,8 +786,18 @@ class VideoPlayerActivity : AppCompatActivity() {
                     stage = "0",
                     status = PrivateResolveClient.STATUS_OK,
                     error = "",
+                    prefetch = if (fromCache) "HIT" else diagnostics.prefetch,
                     maxAvailHeight = outcome.qualities.maxOfOrNull { it.height } ?: outcome.height
                 )
+                if (!fromCache) {
+                    // 방금 받은 결과도 인메모리 캐시에 넣어 뒤로 가기·재시청을 0.01초로 만듭니다.
+                    StreamPrefetchCache.put(
+                        currentVideoId,
+                        requestedMaxHeight,
+                        outcome,
+                        System.currentTimeMillis()
+                    )
+                }
                 if (qualitySwitch) {
                     applySelection(selection, keepPos, announceResume = false)
                     player?.playWhenReady = restorePlay
@@ -1250,9 +1316,43 @@ class VideoPlayerActivity : AppCompatActivity() {
             updateQualityChip(selection)
             updatePlayUi()
             stopExtractorPage()
+            // 재생이 시작되면 플레이리스트의 다음 영상 1개를 백그라운드에서 조용히 미리 해석합니다.
+            maybePrefetchNextVideo()
         } catch (_: Exception) {
             triggerFallback(FallbackTrigger.PLAYER_ERROR)
         }
+    }
+
+    /**
+     * 플레이리스트의 다음 영상 1개를 `GET /private-resolve` 로 조용히 프리페치해
+     * [StreamPrefetchCache] 에 저장합니다. 실패는 완전 무시하고 토스트·진단에도 남기지 않습니다.
+     */
+    private fun maybePrefetchNextVideo() {
+        if (destroyed) return
+        val nextId = FastStartupRules.nextVideoId(playlistIds, playlistIndex)
+        if (nextId.isEmpty()) return
+        val cfg = ServerResolverStore(this).load()
+        if (!ServerResolverRules.isActive(cfg)) return
+        val maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT
+        if (StreamPrefetchCache.containsFresh(nextId, maxHeight, System.currentTimeMillis())) return
+        synchronized(prefetchLock) {
+            if (prefetchInFlightId == nextId) return
+            prefetchInFlightId = nextId
+        }
+        Thread({
+            try {
+                val outcome = PrivateResolveClient.resolve(cfg, nextId, maxHeight)
+                if (outcome is ServerResolveOutcome.Success) {
+                    StreamPrefetchCache.put(nextId, maxHeight, outcome, System.currentTimeMillis())
+                }
+            } catch (_: Exception) {
+                // 프리페치 실패는 재생 흐름에 영향을 주지 않습니다.
+            } finally {
+                synchronized(prefetchLock) {
+                    if (prefetchInFlightId == nextId) prefetchInFlightId = ""
+                }
+            }
+        }, "prefetch-next").start()
     }
 
     private fun stopExtractorPage() {

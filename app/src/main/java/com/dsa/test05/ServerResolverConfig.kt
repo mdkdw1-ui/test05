@@ -2,6 +2,7 @@ package com.dsa.test05
 
 import android.content.Context
 import android.content.SharedPreferences
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
@@ -26,7 +27,9 @@ object ServerResolverRules {
     const val MAX_MAX_HEIGHT = 4320
     const val PATH_PRIVATE_RESOLVE = "/private-resolve"
     const val PATH_PRIVATE_COOKIES = "/private-cookies"
+    const val PATH_PRIVATE_PREFETCH = "/private-prefetch"
     const val HEADER_API_KEY = "X-API-Key"
+    const val MAX_PREFETCH_IDS = 10
 
     private const val MAX_URL_LENGTH = 512
     private const val MAX_TOKEN_LENGTH = 512
@@ -130,6 +133,41 @@ object ServerResolverRules {
     fun buildCookiesUrl(baseUrl: String?): String? {
         val base = normalizeBaseUrl(baseUrl) ?: return null
         return "$base$PATH_PRIVATE_COOKIES"
+    }
+
+    /** 목록 진입 프리페치용 `{baseUrl}/private-prefetch` 주소(POST). */
+    fun buildPrefetchUrl(baseUrl: String?): String? {
+        val base = normalizeBaseUrl(baseUrl) ?: return null
+        return "$base$PATH_PRIVATE_PREFETCH"
+    }
+
+    /**
+     * `POST /private-prefetch` 본문 JSON 을 만듭니다.
+     * - 유효한 11자 영상 ID 만 남기고 중복 제거, 최대 10개
+     * - 남는 ID 가 없으면 null
+     * - 서버 필드명 호환을 위해 `video_ids` 와 `videoIds` 를 같은 배열로 넣습니다.
+     */
+    fun buildPrefetchBody(videoIds: List<String>?, maxHeight: Int = DEFAULT_MAX_HEIGHT): String? {
+        if (videoIds.isNullOrEmpty()) return null
+        val ids = LinkedHashSet<String>()
+        for (raw in videoIds) {
+            val id = raw?.trim().orEmpty()
+            if (!VIDEO_ID_REGEX.matches(id)) continue
+            ids.add(id)
+            if (ids.size >= MAX_PREFETCH_IDS) break
+        }
+        if (ids.isEmpty()) return null
+        return try {
+            val arr = JSONArray()
+            ids.forEach { arr.put(it) }
+            JSONObject()
+                .put("video_ids", arr)
+                .put("videoIds", arr)
+                .put("max_height", sanitizeMaxHeight(maxHeight))
+                .toString()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**

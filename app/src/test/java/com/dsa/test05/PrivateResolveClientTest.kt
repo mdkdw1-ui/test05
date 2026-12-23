@@ -707,4 +707,167 @@ class PrivateResolveClientTest {
             assertFalse("contains :// in: $text", text.contains("://"))
         }
     }
+
+    // ---------------------------------------------------------------- 목록 프리페치 (POST /private-prefetch)
+
+    @Test
+    fun prefetchPostsToEndpointWithApiKeyBodyAndShortTimeouts() {
+        var seenUrl = ""
+        var seenHeaders: Map<String, String> = emptyMap()
+        var seenBody = ""
+        var seenConnect = 0
+        var seenRead = 0
+        val ids = listOf(videoId, "abc_-123XYZ", "bad", videoId)
+        val outcome = PrivateResolveClient.prefetch(config(), ids) { url, headers, body, connectMs, readMs ->
+            seenUrl = url
+            seenHeaders = headers
+            seenBody = body
+            seenConnect = connectMs
+            seenRead = readMs
+            ServerHttpResult(202, "{\"ok\":true,\"queued\":2}")
+        }
+        assertTrue(outcome.queued)
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_QUEUED, outcome.status)
+        assertEquals(2, outcome.requested)
+        assertEquals("https://server.example.com/private-prefetch", seenUrl)
+        assertEquals(token, seenHeaders[ServerResolverRules.HEADER_API_KEY])
+        assertEquals(
+            PrivateResolveClient.CONTENT_TYPE_JSON_UTF8,
+            seenHeaders[PrivateResolveClient.HEADER_CONTENT_TYPE]
+        )
+        assertEquals(PrivateResolveClient.PREFETCH_CONNECT_TIMEOUT_MS, seenConnect)
+        assertEquals(PrivateResolveClient.PREFETCH_READ_TIMEOUT_MS, seenRead)
+
+        val root = JSONObject(seenBody)
+        val arr = root.getJSONArray("video_ids")
+        assertEquals(2, arr.length())
+        assertEquals(videoId, arr.getString(0))
+        assertEquals("abc_-123XYZ", arr.getString(1))
+        assertEquals(2160, root.getInt("max_height"))
+        // 요청 본문에는 토큰·서버 주소가 들어가지 않습니다.
+        assertFalse(seenBody.contains(token))
+        assertFalse(seenBody.contains("server.example.com"))
+    }
+
+    @Test
+    fun prefetchQuietlyIgnoresOldServer404AndAllFailures() {
+        val results = listOf(
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                ServerHttpResult(404, "not found")
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                ServerHttpResult(401, errorJson("UNAUTHORIZED"))
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                ServerHttpResult(503, errorJson("DISABLED"))
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                ServerHttpResult(500, errorJson("YTDLP_ERROR", "detail $token"))
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                ServerHttpResult(timedOut = true)
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                ServerHttpResult(ioError = true)
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                throw SocketTimeoutException("timeout $token")
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                throw RuntimeException("boom $token https://server.example.com")
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                ServerHttpResult(200, "<html>old server $token</html>")
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                ServerHttpResult(200, "{\"ok\":false,\"detail\":\"$token\"}")
+            },
+            PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+                ServerHttpResult(204, "")
+            }
+        )
+        results.forEach { result ->
+            assertFalse(result.queued)
+            assertFalse(result.status.isBlank())
+            val text = result.toString()
+            assertFalse(text.contains(token))
+            assertFalse(text.contains("server.example.com"))
+            assertFalse(text.contains("://"))
+        }
+        // 첫 번째는 구버전 서버 404 → 조용히 PREFETCH_404
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_404, results[0].status)
+        assertEquals(PrivateResolveClient.STATUS_401, results[1].status)
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_DISABLED, results[2].status)
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_TIMEOUT, results[4].status)
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_TIMEOUT, results[6].status)
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_ERROR, results[7].status)
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_ERROR, results[8].status)
+    }
+
+    @Test
+    fun prefetchSkipsWithoutNetworkWhenConfigInactiveOrIdsInvalid() {
+        var called = false
+        val never = ServerHttpPoster { _, _, _, _, _ ->
+            called = true
+            ServerHttpResult(202, "{\"ok\":true,\"queued\":1}")
+        }
+        val disabled = PrivateResolveClient.prefetch(config(enabled = false), listOf(videoId), poster = never)
+        val noToken = PrivateResolveClient.prefetch(config(key = ""), listOf(videoId), poster = never)
+        val badUrl = PrivateResolveClient.prefetch(config(url = "not-a-url"), listOf(videoId), poster = never)
+        val emptyIds = PrivateResolveClient.prefetch(config(), emptyList(), poster = never)
+        val badIds = PrivateResolveClient.prefetch(config(), listOf("short", "bad id"), poster = never)
+        listOf(disabled, noToken, badUrl, emptyIds, badIds).forEach { result ->
+            assertFalse(result.queued)
+            assertEquals(PrivateResolveClient.STATUS_PREFETCH_SKIPPED, result.status)
+            assertEquals(0, result.requested)
+        }
+        assertFalse(called)
+    }
+
+    @Test
+    fun interpretPrefetchResponseHandlesOkAndEdgeStatuses() {
+        val ok202 = PrivateResolveClient.interpretPrefetchResponse(202, body = "{\"ok\":true,\"queued\":3}", requested = 3)
+        assertTrue(ok202.queued)
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_QUEUED, ok202.status)
+        assertEquals(3, ok202.requested)
+
+        val ok200 = PrivateResolveClient.interpretPrefetchResponse(200, body = "{\"ok\":true}")
+        assertTrue(ok200.queued)
+
+        val notFound = PrivateResolveClient.interpretPrefetchResponse(404, body = "{\"ok\":false,\"error\":\"NOT_FOUND\"}")
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_404, notFound.status)
+        assertFalse(notFound.queued)
+
+        val badJson = PrivateResolveClient.interpretPrefetchResponse(202, body = "{garbled")
+        assertFalse(badJson.queued)
+        assertEquals(PrivateResolveClient.STATUS_PREFETCH_ERROR, badJson.status)
+
+        val nullBody = PrivateResolveClient.interpretPrefetchResponse(202, body = null)
+        assertFalse(nullBody.queued)
+    }
+
+    @Test
+    fun prefetchAndDiagnosticsNeverLeakSecrets() {
+        val outcome = PrivateResolveClient.prefetch(config(), listOf(videoId)) { _, _, _, _, _ ->
+            ServerHttpResult(500, errorJson("YTDLP_ERROR", "token=$token url=https://server.example.com"))
+        }
+        val text = outcome.toString() + "|" + outcome.status
+        listOf(token, "server.example.com", "://", videoId).forEach { secret ->
+            assertFalse("leaked $secret in: $text", text.contains(secret))
+        }
+
+        val log = PlaybackDiagnostics(
+            id = videoId,
+            stage = "0",
+            status = PrivateResolveClient.STATUS_OK,
+            prefetch = "HIT"
+        ).toShortLog()
+        assertTrue(log.contains("prefetch=HIT"))
+        listOf(
+            "https://server.example.com", token, "googlevideo.com", "STREAM_SECRET", "AUDIO_SECRET",
+            "X-API-Key", "://"
+        ).forEach { secret ->
+            assertFalse("leaked $secret in: $log", log.contains(secret))
+        }
+    }
 }
