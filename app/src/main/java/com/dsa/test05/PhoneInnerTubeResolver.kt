@@ -332,7 +332,7 @@ object PhoneInnerTubeResolver {
             Thread(r, "phone-it-${seq.incrementAndGet()}").apply { isDaemon = true }
         }
         try {
-            for (client in if (parallel) RESOLVE_CLIENTS else CLIENTS) {
+            for (client in RESOLVE_CLIENTS) {
                 executor.execute {
                     try {
                         val remaining = TOTAL_BUDGET_MS - elapsed(startMs, clock())
