@@ -305,7 +305,7 @@ object PhoneInnerTubeResolver {
                     client = client.clientName
                 )
             }
-            val fetched = fetchSingleClient(client, id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, null)
+            val fetched = fetchSingleClient(client, id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, null, decipher)
             val outcome = fetched.first
             if (outcome is PhoneInnerTubeOutcome.Success) return outcome
             val failure = outcome as PhoneInnerTubeOutcome.Failure
@@ -352,7 +352,7 @@ object PhoneInnerTubeResolver {
                             failures.add(PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()), client = client.clientName))
                             return@execute
                         }
-                        val fetched = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, cipherCandidates)
+                        val fetched = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, cipherCandidates, decipher)
                         val outcome = fetched.first
                         if (outcome is PhoneInnerTubeOutcome.Success) {
                             if (winner.compareAndSet(null, outcome)) done.countDown()
@@ -450,7 +450,8 @@ object PhoneInnerTubeResolver {
         clock: () -> Long,
         startMs: Long,
         remainingMs: Long,
-        cipherCandidates: ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>?
+        cipherCandidates: ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>?,
+        decipher: PhoneCipherDecipher? = null
     ): Pair<PhoneInnerTubeOutcome, String?> {
         val connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
