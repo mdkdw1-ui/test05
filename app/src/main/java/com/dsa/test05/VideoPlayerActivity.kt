@@ -126,6 +126,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var swClientRegistered = false
     private var lastSourceText = ""
     private var playerErrorRetried = false
+    private var stage0PlaybackFailed = false
 
     private val policy = PlayerFallbackPolicy()
     private var fallbackInProgress = false
@@ -370,7 +371,20 @@ class VideoPlayerActivity : AppCompatActivity() {
                 val code = CapturedStreamRules.sanitizeToken(error.errorCodeName.orEmpty()).ifBlank { "PLAYER_ERROR" }
                 diagnostics = diagnostics.copy(status = "PLAYER_ERROR", error = code)
                 val sel = currentSelection
-                if (!playerErrorRetried && sel != null && sel !is StreamSelection.WebFallback) {
+                if (sel != null && sel.source == StreamSource.SERVER && !stage0PlaybackFailed) {
+                    // 서버가 해석한 googlevideo URL은 서버 IP에 묶여 폰에서 403(BAD_HTTP_STATUS)이 날 수 있습니다.
+                    // 같은 URL 재시도 대신 폰 WebView 세션으로 다시 추출(Stage 1)해 폰 IP 기준 URL을 받습니다.
+                    stage0PlaybackFailed = true
+                    val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                    if (pos > pendingStartMs) pendingStartMs = pos
+                    currentSelection = null
+                    loadingText.text = "웹 세션으로 다시 준비 중…"
+                    loadingOverlay.visibility = View.VISIBLE
+                    toast("서버 스트림이 막혀 웹 세션으로 다시 준비합니다")
+                    startExtraction(0)
+                    return
+                }
+                if (code != "ERROR_CODE_IO_BAD_HTTP_STATUS" && !playerErrorRetried && sel != null && sel !is StreamSelection.WebFallback) {
                     // 1회 재시도 전에 진단 정보(status/error)는 이미 보존했습니다.
                     playerErrorRetried = true
                     val pos = try {
@@ -623,6 +637,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         currentSelection = null
         firstReadyForLoad = false
         playerErrorRetried = false
+        stage0PlaybackFailed = false
         lastSourceText = ""
         resetStage2State()
         captureCounter.set(0)
@@ -1524,10 +1539,30 @@ class VideoPlayerActivity : AppCompatActivity() {
         hideControls()
         noticeText.text = policy.messageFor(trigger)
         noticeOverlay.visibility = View.VISIBLE
-        toast("웹 전환 · ${diagnostics.status.ifBlank { trigger.name }} · 웹 화면 '진단' 버튼으로 로그 복사")
+        toast("유튜브 앱 전환 · ${diagnostics.status.ifBlank { trigger.name }}")
         handler.postDelayed({
-            if (!destroyed) openWebInternal()
+            if (!destroyed && !openInYouTubeApp()) openWebInternal()
         }, FALLBACK_DELAY_MS)
+    }
+
+    /** 최종 폴백: 로그인된 유튜브 앱으로 엽니다(비공개도 재생). 실패하면 false를 돌려 웹으로 이어갑니다. */
+    private fun openInYouTubeApp(): Boolean {
+        if (destroyed || isFinishing) return false
+        val base = YouTubeParser.canonicalWatchUrl(currentVideoId)
+        if (base.isBlank()) return false
+        val posSec = try { (player?.currentPosition ?: 0L) / 1000L } catch (_: Exception) { 0L }
+        val url = if (posSec > 3L) "$base&t=${posSec}s" else base
+        return try {
+            cancelExtraction()
+            saveProgressNow()
+            startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                setPackage("com.google.android.youtube")
+            })
+            finish()
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun openWebInternal() {

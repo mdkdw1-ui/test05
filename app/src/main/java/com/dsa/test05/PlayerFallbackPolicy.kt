@@ -39,12 +39,12 @@ class PlayerFallbackPolicy(private val maxAutoFallbacks: Int = 1) {
     val canAutoFallback: Boolean get() = !webOpened && autoFallbacksUsed < maxAutoFallbacks
 
     fun messageFor(trigger: FallbackTrigger): String = when (trigger) {
-        FallbackTrigger.PLAYABILITY -> "이 영상은 앱 재생으로 열 수 없어 웹 재생으로 전환합니다"
-        FallbackTrigger.NO_STREAM -> "재생 정보를 찾지 못해 웹 재생으로 전환합니다"
-        FallbackTrigger.NO_PLAIN_URL -> "고화질 스트림이 막혀 웹 재생으로 전환합니다"
-        FallbackTrigger.PLAYER_ERROR -> "재생이 막혀 웹 재생으로 전환합니다"
-        FallbackTrigger.TIMEOUT -> "준비가 지연되어 웹 재생으로 전환합니다"
-        FallbackTrigger.EXTRACT_FAILED -> "영상 정보를 읽지 못해 웹 재생으로 전환합니다"
+        FallbackTrigger.PLAYABILITY -> "이 영상은 앱 재생으로 열 수 없어 유튜브 앱으로 전환합니다"
+        FallbackTrigger.NO_STREAM -> "재생 정보를 찾지 못해 유튜브 앱으로 전환합니다"
+        FallbackTrigger.NO_PLAIN_URL -> "고화질 스트림이 막혀 유튜브 앱으로 전환합니다"
+        FallbackTrigger.PLAYER_ERROR -> "재생이 막혀 유튜브 앱으로 전환합니다"
+        FallbackTrigger.TIMEOUT -> "준비가 지연되어 유튜브 앱으로 전환합니다"
+        FallbackTrigger.EXTRACT_FAILED -> "영상 정보를 읽지 못해 유튜브 앱으로 전환합니다"
     }
 
     companion object {
