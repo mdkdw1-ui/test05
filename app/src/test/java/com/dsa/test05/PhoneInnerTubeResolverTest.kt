@@ -702,8 +702,8 @@ class PhoneInnerTubeResolverTest {
     @Test
     fun versionConstantsMatchSpec() {
         assertEquals(2_000, PhoneInnerTubeResolver.CONNECT_TIMEOUT_MS)
-        assertEquals(3_000, PhoneInnerTubeResolver.READ_TIMEOUT_MS)
-        assertEquals(4_500L, PhoneInnerTubeResolver.TOTAL_BUDGET_MS)
+        assertEquals(2_500, PhoneInnerTubeResolver.READ_TIMEOUT_MS)
+        assertEquals(3_500L, PhoneInnerTubeResolver.TOTAL_BUDGET_MS)
         assertEquals(720, PhoneInnerTubeResolver.MIN_HD_HEIGHT)
         assertEquals(2160, PhoneInnerTubeResolver.MAX_HEIGHT_CAP)
         assertEquals(listOf("WEB", "MWEB", "TVHTML5"), PhoneInnerTubeResolver.CLIENTS.map { it.clientName })

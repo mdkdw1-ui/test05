@@ -480,14 +480,14 @@ class CapturedStreamRulesTest {
             "maxAvailHeight=1080 capturedItags=137,140 sabrSeen=true error=ERROR_CODE_IO_BAD_HTTP_STATUS " +
             "extractAttempt=2 pageUrlHost=m extractFound=true videoPlayState=playing captureCount=5 " +
             "webCaptureCount=1 swCaptureCount=2 perfCaptureCount=2 swSupported=true " +
-            "resEntryCount=10 playerHost=googlevideo prefetch=HIT phoneIT=none"
+            "resEntryCount=10 playerHost=googlevideo prefetch=HIT phoneIT=none startupMs=0"
         assertEquals(expectedPrefix, log)
 
         val keys = listOf(
             "id=", "stage=", "status=", "cipherCount=", "maxAvailHeight=", "capturedItags=",
             "sabrSeen=", "error=", "extractAttempt=", "pageUrlHost=", "extractFound=",
             "videoPlayState=", "captureCount=", "webCaptureCount=", "swCaptureCount=",
-            "perfCaptureCount=", "swSupported=", "resEntryCount=", "playerHost=", "prefetch=", "phoneIT="
+            "perfCaptureCount=", "swSupported=", "resEntryCount=", "playerHost=", "prefetch=", "phoneIT=", "startupMs="
         )
         keys.forEach { assertTrue("missing $it", log.contains(it)) }
 

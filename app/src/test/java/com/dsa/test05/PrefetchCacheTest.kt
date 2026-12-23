@@ -83,10 +83,10 @@ class PrefetchCacheTest {
 
     @Test
     fun fastStartupRulesMatchSpec() {
-        assertEquals(10_000, FastStartupRules.MIN_BUFFER_MS)
-        assertEquals(30_000, FastStartupRules.MAX_BUFFER_MS)
-        assertEquals(1_000, FastStartupRules.BUFFER_FOR_PLAYBACK_MS)
-        assertEquals(2_000, FastStartupRules.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
+        assertEquals(6_000, FastStartupRules.MIN_BUFFER_MS)
+        assertEquals(25_000, FastStartupRules.MAX_BUFFER_MS)
+        assertEquals(350, FastStartupRules.BUFFER_FOR_PLAYBACK_MS)
+        assertEquals(1_200, FastStartupRules.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
         assertEquals(3, FastStartupRules.PREFETCH_MAX_VIDEOS)
         assertEquals(20, FastStartupRules.PREFETCH_MAX_ENTRIES)
         assertEquals(30 * 60 * 1000L, FastStartupRules.PREFETCH_MAX_TTL_MS)
