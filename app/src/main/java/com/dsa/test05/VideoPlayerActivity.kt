@@ -145,6 +145,11 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var awaitingStage0 = false
     private var stage0Token = 0
 
+    // Stage -1(폰 직접 인증 InnerTube, 서버 부하 0) 상태
+    private var awaitingPhoneIt = false
+    private var phoneItToken = 0
+    private var phonePlaybackFailed = false
+
     // 다음 영상 프리페치 상태(백그라운드에서 다음 영상 1개를 미리 해석해 인메모리 캐시에 저장)
     private val prefetchLock = Any()
     private var prefetchInFlightId = ""
@@ -389,6 +394,34 @@ class VideoPlayerActivity : AppCompatActivity() {
                 val code = CapturedStreamRules.sanitizeToken(error.errorCodeName.orEmpty()).ifBlank { "PLAYER_ERROR" }
                 diagnostics = diagnostics.copy(status = "PLAYER_ERROR", error = code)
                 val sel = currentSelection
+                if (sel != null && sel.source == StreamSource.PHONE && !phonePlaybackFailed) {
+                    // 폰에서 직접 인증해 받은 스트림이 403/오류로 막히면 캐시를 지우고
+                    // 기존 서버 Stage 0 → Stage 1 → Stage 2 → 웹 폴백 순서로 한 번 내려갑니다.
+                    phonePlaybackFailed = true
+                    StreamPrefetchCache.invalidate(currentVideoId)
+                    val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                    if (pos > pendingStartMs) pendingStartMs = pos
+                    currentSelection = null
+                    loadingOverlay.visibility = View.VISIBLE
+                    val fallbackCfg = ServerResolverStore(this@VideoPlayerActivity).load()
+                    if (ServerResolverRules.isActive(fallbackCfg)) {
+                        loadingText.text = "서버 고화질 준비 중…"
+                        toast("폰 직접 스트림이 막혀 서버로 다시 준비합니다")
+                        startStage0(
+                            config = fallbackCfg,
+                            videoId = currentVideoId,
+                            maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
+                            keepPos = pendingStartMs,
+                            restorePlay = true,
+                            qualitySwitch = false
+                        )
+                    } else {
+                        loadingText.text = "웹 세션으로 다시 준비 중…"
+                        toast("폰 직접 스트림이 막혀 웹 세션으로 다시 준비합니다")
+                        startExtraction(0)
+                    }
+                    return
+                }
                 if (sel != null && sel.source == StreamSource.SERVER && !stage0PlaybackFailed) {
                     // 서버가 해석한 googlevideo URL은 서버 IP에 묶여 폰에서 403(BAD_HTTP_STATUS)이 날 수 있습니다.
                     // 같은 URL 재시도 대신 폰 WebView 세션으로 다시 추출(Stage 1)해 폰 IP 기준 URL을 받습니다.
@@ -658,6 +691,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         firstReadyForLoad = false
         playerErrorRetried = false
         stage0PlaybackFailed = false
+        phonePlaybackFailed = false
         lastSourceText = ""
         resetStage2State()
         captureCounter.set(0)
@@ -688,49 +722,187 @@ class VideoPlayerActivity : AppCompatActivity() {
             return
         }
         val serverConfig = ServerResolverStore(this).load()
-        if (ServerResolverRules.isActive(serverConfig)) {
-            val nowMs = System.currentTimeMillis()
-            val cached = StreamPrefetchCache.get(
-                currentVideoId,
-                ServerResolverRules.DEFAULT_MAX_HEIGHT,
-                nowMs
-            )
-            if (cached != null) {
-                // v1.20: 프리페치 캐시 히트 → 서버 대기 없이 0.01초 즉시 ExoPlayer 재생!
+        val nowMs = System.currentTimeMillis()
+        val cached = StreamPrefetchCache.get(
+            currentVideoId,
+            ServerResolverRules.DEFAULT_MAX_HEIGHT,
+            nowMs
+        )
+        if (cached != null) {
+            if (cached.selection.source == StreamSource.PHONE) {
+                // v1.22: 폰 직접 인증 InnerTube 성공 결과를 인메모리 캐시에서 즉시 재생(서버 호출 0).
                 diagnostics = diagnostics.copy(
-                    stage = "0",
-                    status = PrivateResolveClient.STATUS_OK,
+                    stage = "-1",
+                    status = PhoneInnerTubeResolver.STATUS_OK,
                     error = "",
                     prefetch = "HIT",
-                    maxAvailHeight = cached.qualities.maxOfOrNull { it.height } ?: cached.height
+                    maxAvailHeight = cached.qualities.maxOfOrNull { it.height } ?: cached.height,
+                    phoneIT = PhoneInnerTubeResolver.okDiagToken(cached.height)
                 )
                 loadingText.text = "즉시 재생 준비 중…"
-                onStage0Result(
-                    outcome = cached,
-                    qualitySwitch = false,
-                    keepPos = pendingStartMs,
-                    restorePlay = true,
-                    requestedMaxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
-                    fromCache = true
-                )
+                applySelection(cached.selection, pendingStartMs, announceResume = true)
                 return
             }
-            // Stage 0: 서버(yt-dlp)가 비공개 영상도 HD/4K 로 즉시 해석합니다.
-            diagnostics = diagnostics.copy(prefetch = "MISS")
-            loadingText.text = "서버 고화질 준비 중…"
-            startStage0(
-                config = serverConfig,
-                videoId = currentVideoId,
-                maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
+            // v1.20: 프리페치 캐시 히트 → 서버 대기 없이 0.01초 즉시 ExoPlayer 재생!
+            diagnostics = diagnostics.copy(
+                stage = "0",
+                status = PrivateResolveClient.STATUS_OK,
+                error = "",
+                prefetch = "HIT",
+                maxAvailHeight = cached.qualities.maxOfOrNull { it.height } ?: cached.height
+            )
+            loadingText.text = "즉시 재생 준비 중…"
+            onStage0Result(
+                outcome = cached,
+                qualitySwitch = false,
                 keepPos = pendingStartMs,
                 restorePlay = true,
-                qualitySwitch = false
+                requestedMaxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
+                fromCache = true
             )
-        } else {
-            // 미설정/사용 안 함도 안전 코드만 남기고 기존 Stage 1 로 이어갑니다.
-            diagnostics = diagnostics.copy(stage = "0", status = PrivateResolveClient.STATUS_DISABLED)
-            startExtraction(0)
+            return
         }
+        // v1.22 Stage -1: 인메모리 캐시에 없으면 폰에 저장된 로그인 쿠키 + SAPISIDHASH 로 InnerTube 를
+        // 직접 호출해 HD 평문 URL 을 즉시 받습니다(서버 oravm1 요청 0회, 예산 4.5초).
+        // 실패/암호화/저화질이면 지체 없이 기존 서버 Stage 0 → Stage 1 → Stage 2 → 웹 폴백으로 내려갑니다.
+        diagnostics = diagnostics.copy(prefetch = "MISS")
+        loadingText.text = "즉시 재생 준비 중…"
+        startPhoneInnerTube(
+            videoId = currentVideoId,
+            serverConfig = serverConfig,
+            preferHeight = null,
+            keepPos = pendingStartMs,
+            restorePlay = true,
+            qualitySwitch = false
+        )
+    }
+
+    // ---------------------------------------------------------------- Stage -1 (폰 직접 인증 InnerTube)
+
+    /**
+     * 폰 직접 인증 InnerTube(Stage -1)를 백그라운드에서 호출합니다.
+     * - 쿠키는 메인 스레드에서 CookieManager 로 읽어 요청에만 쓰고 로그·진단·토스트에 남기지 않습니다.
+     * - 성공(HD 평문 URL) 시 서버 요청 0회로 바로 ExoPlayer 재생, 실패 시 기존 Stage 0 → Stage 1 로 이어갑니다.
+     */
+    private fun startPhoneInnerTube(
+        videoId: String,
+        serverConfig: ServerResolverConfig,
+        preferHeight: Int?,
+        keepPos: Long,
+        restorePlay: Boolean,
+        qualitySwitch: Boolean
+    ) {
+        if (destroyed) return
+        phoneItToken++
+        val token = phoneItToken
+        awaitingPhoneIt = true
+        if (!qualitySwitch) diagnostics = diagnostics.copy(stage = "-1", status = "", error = "")
+        val cookie = try {
+            CookieManager.getInstance().getCookie(PhoneInnerTubeResolver.ORIGIN).orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        if (cookie.isBlank()) {
+            awaitingPhoneIt = false
+            onPhoneInnerTubeResult(
+                outcome = PhoneInnerTubeOutcome.Failure(PhoneInnerTubeResolver.STATUS_NO_COOKIE, 0L),
+                serverConfig = serverConfig,
+                keepPos = keepPos,
+                restorePlay = restorePlay,
+                qualitySwitch = qualitySwitch,
+                preferHeight = preferHeight
+            )
+            return
+        }
+        Thread({
+            val outcome = try {
+                PhoneInnerTubeResolver.resolve(videoId, cookie, preferHeight = preferHeight)
+            } catch (_: Exception) {
+                PhoneInnerTubeOutcome.Failure(PhoneInnerTubeResolver.STATUS_ERROR, 0L)
+            }
+            handler.post {
+                if (destroyed || token != phoneItToken || !awaitingPhoneIt) return@post
+                awaitingPhoneIt = false
+                onPhoneInnerTubeResult(
+                    outcome = outcome,
+                    serverConfig = serverConfig,
+                    keepPos = keepPos,
+                    restorePlay = restorePlay,
+                    qualitySwitch = qualitySwitch,
+                    preferHeight = preferHeight
+                )
+            }
+        }, "phone-itube").start()
+    }
+
+    private fun onPhoneInnerTubeResult(
+        outcome: PhoneInnerTubeOutcome,
+        serverConfig: ServerResolverConfig,
+        keepPos: Long,
+        restorePlay: Boolean,
+        qualitySwitch: Boolean,
+        preferHeight: Int?
+    ) {
+        if (destroyed) return
+        val diag = PhoneInnerTubeResolver.diagToken(outcome)
+        when (outcome) {
+            is PhoneInnerTubeOutcome.Success -> {
+                val selection = outcome.selection
+                diagnostics = diagnostics.copy(
+                    stage = "-1",
+                    status = PhoneInnerTubeResolver.STATUS_OK,
+                    error = "",
+                    maxAvailHeight = outcome.qualities.maxOfOrNull { it.height } ?: outcome.height,
+                    phoneIT = diag
+                )
+                if (!qualitySwitch && preferHeight == null) {
+                    // 성공 결과도 인메모리 캐시에 저장해 뒤로 가기·재시청을 즉시 재생으로 만듭니다.
+                    StreamPrefetchCache.put(
+                        currentVideoId,
+                        ServerResolverRules.DEFAULT_MAX_HEIGHT,
+                        outcome.toServerSuccess(),
+                        System.currentTimeMillis()
+                    )
+                }
+                if (qualitySwitch) {
+                    applySelection(selection, keepPos, announceResume = false)
+                    player?.playWhenReady = restorePlay
+                    toast("화질 변경 · ${selection.qualityLabel} (폰 직접 인증)")
+                } else {
+                    applySelection(selection, keepPos, announceResume = true)
+                }
+            }
+            is PhoneInnerTubeOutcome.Failure -> {
+                diagnostics = diagnostics.copy(phoneIT = diag)
+                if (qualitySwitch) {
+                    // 재생 중이던 화면은 그대로 두고 안내만 합니다.
+                    toast("선택한 화질은 바로 재생할 수 없습니다")
+                    return
+                }
+                if (ServerResolverRules.isActive(serverConfig)) {
+                    // 실패 시 지체 없이 기존 서버 Stage 0(/private-resolve)으로 내려갑니다.
+                    loadingText.text = "서버 고화질 준비 중…"
+                    diagnostics = diagnostics.copy(stage = "0", status = "", error = "")
+                    startStage0(
+                        config = serverConfig,
+                        videoId = currentVideoId,
+                        maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
+                        keepPos = keepPos,
+                        restorePlay = restorePlay,
+                        qualitySwitch = false
+                    )
+                } else {
+                    // 서버 미설정도 안전 코드만 남기고 기존 Stage 1(WebView 추출)로 이어갑니다.
+                    diagnostics = diagnostics.copy(stage = "0", status = PrivateResolveClient.STATUS_DISABLED)
+                    startExtraction(0)
+                }
+            }
+        }
+    }
+
+    private fun cancelPhoneInnerTube() {
+        awaitingPhoneIt = false
+        phoneItToken++
     }
 
     // ---------------------------------------------------------------- Stage 0 (서버 yt-dlp)
@@ -870,6 +1042,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private fun cancelExtraction() {
         awaitingExtraction = false
         extractToken++
+        cancelPhoneInnerTube()
         cancelStage0()
         synchronized(captureLock) {
             stage2Armed = false
@@ -1259,6 +1432,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         val captured = when (selection.source) {
             StreamSource.CAPTURED -> synchronized(captureLock) { HashMap(capturedHeaders) }
             StreamSource.SERVER -> selection.httpHeaders
+            StreamSource.PHONE -> selection.httpHeaders
             StreamSource.DIRECT -> emptyMap()
         }
         val headers = LinkedHashMap<String, String>()
@@ -1451,6 +1625,26 @@ class VideoPlayerActivity : AppCompatActivity() {
                 options.getOrNull(item.itemId - QUALITY_OPTION_BASE)?.height
             }
             preferHeight = chosenHeight
+            if (selectionNow.source == StreamSource.PHONE) {
+                // 폰 직접 인증 InnerTube: 다른 해상도를 고르면 그 화질로 다시 해석합니다(실패 시 현재 화면 유지).
+                val keepPos = try {
+                    player?.currentPosition ?: 0L
+                } catch (_: Exception) {
+                    0L
+                }
+                val wasPlaying = player?.playWhenReady ?: true
+                toast(if (chosenHeight == null) "자동 화질 불러오는 중…" else "${chosenHeight}p 화질 불러오는 중…")
+                startPhoneInnerTube(
+                    videoId = currentVideoId,
+                    serverConfig = ServerResolverStore(this).load(),
+                    preferHeight = chosenHeight,
+                    keepPos = keepPos,
+                    restorePlay = wasPlaying,
+                    qualitySwitch = true
+                )
+                showControls(autoHide = wasPlaying)
+                return@setOnMenuItemClickListener true
+            }
             if (selectionNow.source == StreamSource.SERVER) {
                 // 서버(Stage 0) 해석: 다른 해상도를 고르면 max_height={선택}으로 재호출합니다.
                 val cfg = ServerResolverStore(this).load()
@@ -1503,6 +1697,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private fun sourceLabelFor(source: StreamSource): String = when (source) {
         StreamSource.CAPTURED -> "HD가로채기"
         StreamSource.SERVER -> "서버 yt-dlp"
+        StreamSource.PHONE -> "폰 직접 인증"
         StreamSource.DIRECT -> "직접"
     }
 
