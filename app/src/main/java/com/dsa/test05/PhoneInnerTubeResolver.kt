@@ -73,7 +73,9 @@ sealed class PhoneInnerTubeOutcome {
         override val status: String,
         override val elapsedMs: Long,
         val httpStatus: Int = 0,
-        val client: String = ""
+        val client: String = "",
+        /** 진단용 안전 원인 코드(쿠키·URL 없음): IO_ERR / PARSE_ERR / NO_SD / PS_... / EMPTY_BODY 등. */
+        val detail: String = ""
     ) : PhoneInnerTubeOutcome()
 }
 
@@ -343,7 +345,19 @@ object PhoneInnerTubeResolver {
             executor.shutdownNow()
         }
         winner.get()?.let { return it }
-        return failures.lastOrNull() ?: PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()))
+        return failures.minByOrNull { failurePriority(it.status) }
+            ?: PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()))
+    }
+
+    private fun failurePriority(status: String): Int = when (status) {
+        STATUS_CIPHER_ONLY -> 0
+        STATUS_LOW_RES_ONLY -> 1
+        STATUS_BOT_CHECK -> 2
+        STATUS_LOGIN_REQUIRED -> 3
+        STATUS_HTTP_ERR -> 4
+        STATUS_ERROR -> 5
+        STATUS_TIMEOUT -> 6
+        else -> 7
     }
 
     private fun fetchSingleClient(
@@ -376,7 +390,7 @@ object PhoneInnerTubeResolver {
             return PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsedNow, client = client.clientName)
         }
         if (result.ioError) {
-            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedNow, client = client.clientName)
+            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedNow, client = client.clientName, detail = "IO_ERR")
         }
         if (result.statusCode !in 200..299) {
             return PhoneInnerTubeOutcome.Failure(
@@ -399,9 +413,16 @@ object PhoneInnerTubeResolver {
         elapsedMs: Long,
         client: InnerTubeClient
     ): PhoneInnerTubeOutcome {
+        if (body.isNullOrBlank()) {
+            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName, "EMPTY_BODY")
+        }
         val parsed = StreamSelector.parse(body)
         if (!parsed.found) {
-            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName)
+            val truncated = body.length >= UrlConnectionPhoneInnerTubePoster.MAX_BODY_CHARS
+            return PhoneInnerTubeOutcome.Failure(
+                STATUS_ERROR, elapsedMs, 200, client.clientName,
+                if (truncated) "BODY_TRUNC" else "PARSE_ERR"
+            )
         }
         val status = parsed.status.trim().uppercase(Locale.ROOT)
         val reason = parsed.reason.lowercase(Locale.ROOT)
@@ -414,10 +435,11 @@ object PhoneInnerTubeResolver {
             ) {
                 return PhoneInnerTubeOutcome.Failure(STATUS_LOGIN_REQUIRED, elapsedMs, 200, client.clientName)
             }
-            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName)
+            val psCode = CapturedStreamRules.sanitizeToken(status, 18).ifBlank { "OTHER" }
+            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName, "PS_$psCode")
         }
         if (parsed.streamingData == null) {
-            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName)
+            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName, "NO_SD")
         }
 
         val autoSel = StreamSelector.select(body, null)
@@ -425,7 +447,10 @@ object PhoneInnerTubeResolver {
             return when (autoSel.reason) {
                 StreamSelector.REASON_NO_PLAIN_URL ->
                     PhoneInnerTubeOutcome.Failure(STATUS_CIPHER_ONLY, elapsedMs, 200, client.clientName)
-                else -> PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName)
+                else -> PhoneInnerTubeOutcome.Failure(
+                    STATUS_ERROR, elapsedMs, 200, client.clientName,
+                    CapturedStreamRules.sanitizeToken("SEL_${autoSel.reason}", 24)
+                )
             }
         }
 
@@ -435,7 +460,7 @@ object PhoneInnerTubeResolver {
                 ?: return PhoneInnerTubeOutcome.Failure(STATUS_LOW_RES_ONLY, elapsedMs, 200, client.clientName)
             val cappedSel = StreamSelector.select(body, capped.height)
             if (cappedSel is StreamSelection.WebFallback) {
-                return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName)
+                return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName, "CAP_FAIL")
             }
             chosen = cappedSel
         }
@@ -538,7 +563,7 @@ object PhoneInnerTubeResolver {
  */
 object UrlConnectionPhoneInnerTubePoster : PhoneInnerTubeFetcher {
 
-    private const val MAX_BODY_CHARS = 512 * 1024
+    internal const val MAX_BODY_CHARS = 2 * 1024 * 1024
 
     override fun post(
         url: String,

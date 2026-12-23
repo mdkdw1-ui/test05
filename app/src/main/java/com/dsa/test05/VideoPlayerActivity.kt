@@ -149,6 +149,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var awaitingPhoneIt = false
     private var phoneItToken = 0
     private var phonePlaybackFailed = false
+    private var lastPhoneErrorDetail = ""
 
     // 다음 영상 프리페치 상태(백그라운드에서 다음 영상 1개를 미리 해석해 인메모리 캐시에 저장)
     private val prefetchLock = Any()
@@ -701,6 +702,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         playerErrorRetried = false
         stage0PlaybackFailed = false
         phonePlaybackFailed = false
+        lastPhoneErrorDetail = ""
         lastSourceText = ""
         resetStage2State()
         captureCounter.set(0)
@@ -878,7 +880,13 @@ class VideoPlayerActivity : AppCompatActivity() {
                 }
             }
             is PhoneInnerTubeOutcome.Failure -> {
-                diagnostics = diagnostics.copy(phoneIT = diag)
+                val safeDetail = CapturedStreamRules.sanitizeToken(
+                    if (outcome.client.isNotBlank() && outcome.detail.isNotBlank()) "${outcome.client}:${outcome.detail}"
+                    else outcome.detail.ifBlank { outcome.client },
+                    24
+                )
+                lastPhoneErrorDetail = safeDetail
+                diagnostics = diagnostics.copy(phoneIT = diag, error = safeDetail)
                 if (qualitySwitch) {
                     // 재생 중이던 화면은 그대로 두고 안내만 합니다.
                     toast("선택한 화질은 바로 재생할 수 없습니다")
@@ -962,7 +970,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                 diagnostics = diagnostics.copy(
                     stage = "0",
                     status = PrivateResolveClient.STATUS_OK,
-                    error = "",
+                    error = lastPhoneErrorDetail,
                     prefetch = if (fromCache) "HIT" else diagnostics.prefetch,
                     maxAvailHeight = outcome.qualities.maxOfOrNull { it.height } ?: outcome.height
                 )
