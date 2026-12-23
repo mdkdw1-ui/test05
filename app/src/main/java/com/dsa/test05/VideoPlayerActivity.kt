@@ -823,7 +823,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         }
         Thread({
             val outcome = try {
-                PhoneInnerTubeResolver.resolve(videoId, cookie, preferHeight = preferHeight)
+                PhoneInnerTubeResolver.resolve(videoId, cookie, preferHeight = preferHeight, decipher = NewPipeCipherDecipher)
             } catch (_: Exception) {
                 PhoneInnerTubeOutcome.Failure(PhoneInnerTubeResolver.STATUS_ERROR, 0L)
             }
@@ -1560,7 +1560,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         Thread({
             try {
                 if (cookie.isNotBlank()) {
-                    val phoneOutcome = PhoneInnerTubeResolver.resolve(nextId, cookie)
+                    val phoneOutcome = PhoneInnerTubeResolver.resolve(nextId, cookie, decipher = NewPipeCipherDecipher)
                     if (phoneOutcome is PhoneInnerTubeOutcome.Success) {
                         StreamPrefetchCache.put(nextId, maxHeight, phoneOutcome.toServerSuccess(), System.currentTimeMillis())
                         return@Thread

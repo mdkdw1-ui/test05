@@ -260,7 +260,8 @@ object PhoneInnerTubeResolver {
         nowSec: Long = System.currentTimeMillis() / 1000L,
         fetcher: PhoneInnerTubeFetcher = UrlConnectionPhoneInnerTubePoster,
         clock: () -> Long = { System.currentTimeMillis() },
-        parallel: Boolean = (fetcher === UrlConnectionPhoneInnerTubePoster)
+        parallel: Boolean = (fetcher === UrlConnectionPhoneInnerTubePoster),
+        decipher: PhoneCipherDecipher? = null
     ): PhoneInnerTubeOutcome {
         val startMs = clock()
         val id = videoId.trim()
@@ -273,7 +274,7 @@ object PhoneInnerTubeResolver {
             return PhoneInnerTubeOutcome.Failure(STATUS_NO_COOKIE, elapsed(startMs, clock()))
         }
         if (parallel && CLIENTS.size > 1) {
-            return resolveParallel(id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs)
+            return resolveParallel(id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, decipher)
         }
 
         var lastFailure: PhoneInnerTubeOutcome.Failure? = null
@@ -286,9 +287,18 @@ object PhoneInnerTubeResolver {
                     client = client.clientName
                 )
             }
-            val outcome = fetchSingleClient(client, id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining)
+            val fetched = fetchSingleClient(client, id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, null)
+            val outcome = fetched.first
             if (outcome is PhoneInnerTubeOutcome.Success) return outcome
             val failure = outcome as PhoneInnerTubeOutcome.Failure
+            if (decipher != null && fetched.second != null &&
+                (failure.status == STATUS_CIPHER_ONLY || failure.status == STATUS_LOW_RES_ONLY)
+            ) {
+                val solved = PhoneCipherHelper.selectAndDecipher(
+                    fetched.second!!, id, client, preferHeight, elapsed(startMs, clock()), decipher
+                )
+                if (solved is PhoneInnerTubeOutcome.Success) return solved
+            }
             if (failure.status == STATUS_TIMEOUT) return failure
             lastFailure = failure
         }
@@ -303,10 +313,12 @@ object PhoneInnerTubeResolver {
         nowSec: Long,
         fetcher: PhoneInnerTubeFetcher,
         clock: () -> Long,
-        startMs: Long
+        startMs: Long,
+        decipher: PhoneCipherDecipher?
     ): PhoneInnerTubeOutcome {
         val winner = AtomicReference<PhoneInnerTubeOutcome.Success?>(null)
         val failures = ConcurrentLinkedQueue<PhoneInnerTubeOutcome.Failure>()
+        val cipherCandidates = ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>()
         val remainingTasks = AtomicInteger(CLIENTS.size)
         val done = CountDownLatch(1)
         val seq = AtomicInteger(0)
@@ -322,7 +334,8 @@ object PhoneInnerTubeResolver {
                             failures.add(PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()), client = client.clientName))
                             return@execute
                         }
-                        val outcome = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining)
+                        val fetched = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, cipherCandidates)
+                        val outcome = fetched.first
                         if (outcome is PhoneInnerTubeOutcome.Success) {
                             if (winner.compareAndSet(null, outcome)) done.countDown()
                         } else {
@@ -345,6 +358,17 @@ object PhoneInnerTubeResolver {
             executor.shutdownNow()
         }
         winner.get()?.let { return it }
+        if (decipher != null && cipherCandidates.isNotEmpty()) {
+            for ((body, client) in cipherCandidates) {
+                val solved = PhoneCipherHelper.selectAndDecipher(
+                    body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher
+                )
+                if (solved is PhoneInnerTubeOutcome.Success) return solved
+            }
+            val best = failures.minByOrNull { failurePriority(it.status) }
+            return (best ?: PhoneInnerTubeOutcome.Failure(STATUS_CIPHER_ONLY, elapsed(startMs, clock())))
+                .copy(elapsedMs = elapsed(startMs, clock()), detail = "DECIPHER_ERR")
+        }
         return failures.minByOrNull { failurePriority(it.status) }
             ?: PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()))
     }
@@ -370,8 +394,9 @@ object PhoneInnerTubeResolver {
         fetcher: PhoneInnerTubeFetcher,
         clock: () -> Long,
         startMs: Long,
-        remainingMs: Long
-    ): PhoneInnerTubeOutcome {
+        remainingMs: Long,
+        cipherCandidates: ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>?
+    ): Pair<PhoneInnerTubeOutcome, String?> {
         val connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val headers = buildClientHeaders(client, cookie, sapisid, nowSec)
@@ -387,10 +412,10 @@ object PhoneInnerTubeResolver {
         }
         val elapsedNow = elapsed(startMs, clock())
         if (result.timedOut) {
-            return PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsedNow, client = client.clientName)
+            return PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsedNow, client = client.clientName) to null
         }
         if (result.ioError) {
-            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedNow, client = client.clientName, detail = "IO_ERR")
+            return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedNow, client = client.clientName, detail = "IO_ERR") to null
         }
         if (result.statusCode !in 200..299) {
             return PhoneInnerTubeOutcome.Failure(
@@ -398,9 +423,17 @@ object PhoneInnerTubeResolver {
                 elapsedNow,
                 httpStatus = result.statusCode,
                 client = client.clientName
-            )
+            ) to null
         }
-        return evaluateResponse(result.body, preferHeight, elapsedNow, client)
+        val outcome = evaluateResponse(result.body, preferHeight, elapsedNow, client)
+        if (outcome is PhoneInnerTubeOutcome.Failure &&
+            (outcome.status == STATUS_CIPHER_ONLY || outcome.status == STATUS_LOW_RES_ONLY) &&
+            result.body.isNotBlank()
+        ) {
+            cipherCandidates?.add(result.body to client)
+            return outcome to result.body
+        }
+        return outcome to null
     }
 
     /**

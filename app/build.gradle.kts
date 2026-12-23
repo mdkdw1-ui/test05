@@ -56,6 +56,7 @@ viewBinding = true
 compileOptions {
 sourceCompatibility = JavaVersion.VERSION_17
 targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
 }
 
 kotlinOptions {
@@ -75,6 +76,9 @@ implementation("androidx.recyclerview:recyclerview:1.3.2")
 // v1.12: 네이티브 ExoPlayer(Media3) 재생 — 분리 비디오+오디오 MergingMediaSource 재생
 implementation("androidx.media3:media3-exoplayer:1.3.1")
 implementation("androidx.media3:media3-ui:1.3.1")
+    // v1.23: 폰 로컬 signatureCipher / n 파라미터 복호화 (base.js 캐시, 서버 부하 0)
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.0")
 testImplementation("junit:junit:4.13.2")
 testImplementation("org.json:json:20240303")
 }

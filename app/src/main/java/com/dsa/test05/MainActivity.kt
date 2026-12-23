@@ -560,7 +560,7 @@ class MainActivity : AppCompatActivity() {
                         for (id in topIds) {
                             try {
                                 if (StreamPrefetchCache.containsFresh(id, maxHeight, System.currentTimeMillis())) continue
-                                val outcome = PhoneInnerTubeResolver.resolve(id, cookie)
+                                val outcome = PhoneInnerTubeResolver.resolve(id, cookie, decipher = NewPipeCipherDecipher)
                                 if (outcome is PhoneInnerTubeOutcome.Success) {
                                     StreamPrefetchCache.put(id, maxHeight, outcome.toServerSuccess(), System.currentTimeMillis())
                                 }
