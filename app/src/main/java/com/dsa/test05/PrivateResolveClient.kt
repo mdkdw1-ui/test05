@@ -577,7 +577,7 @@ object UrlConnectionServerFetcher : ServerHttpFetcher {
                 instanceFollowRedirects = true
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "test05-android/1.20")
+                setRequestProperty("User-Agent", "test05-android/1.21")
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
             conn = c
@@ -638,7 +638,7 @@ object UrlConnectionServerPoster : ServerHttpPoster {
                 doOutput = true
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "test05-android/1.20")
+                setRequestProperty("User-Agent", "test05-android/1.21")
                 setRequestProperty(PrivateResolveClient.HEADER_CONTENT_TYPE, PrivateResolveClient.CONTENT_TYPE_JSON_UTF8)
                 for ((k, v) in headers) setRequestProperty(k, v)
             }

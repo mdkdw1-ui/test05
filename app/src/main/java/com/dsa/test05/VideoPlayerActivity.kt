@@ -1324,10 +1324,13 @@ class VideoPlayerActivity : AppCompatActivity() {
     }
 
     /**
-     * 플레이리스트의 다음 영상 1개를 `GET /private-resolve` 로 조용히 프리페치해
+     * v1.21: 백그라운드 프리페치 기본 OFF — 서버 보호를 위해 재생 시작 시 다음 영상
+     * `GET /private-resolve` 를 전혀 호출하지 않습니다(기본 `FastStartupRules.BACKGROUND_PREFETCH_ENABLED = false` → 서버 부하 0).
+     * v1.20: 플레이리스트의 다음 영상 1개를 `GET /private-resolve` 로 조용히 프리페치해
      * [StreamPrefetchCache] 에 저장합니다. 실패는 완전 무시하고 토스트·진단에도 남기지 않습니다.
      */
     private fun maybePrefetchNextVideo() {
+        if (!FastStartupRules.isBackgroundPrefetchAllowed()) return
         if (destroyed) return
         val nextId = FastStartupRules.nextVideoId(playlistIds, playlistIndex)
         if (nextId.isEmpty()) return

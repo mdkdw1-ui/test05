@@ -529,11 +529,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * v1.21: 백그라운드 프리페치 기본 OFF — 서버 보호를 위해 목록 진입 시 `POST /private-prefetch` 를
+     * 전혀 호출하지 않습니다(기본 `FastStartupRules.BACKGROUND_PREFETCH_ENABLED = false` → 서버 부하 0).
      * v1.20: 목록에 영상이 보이면 서버 설정이 켜져 있을 때만 최근/상위 최대 3개 영상 ID 로
      * `POST /private-prefetch` 를 백그라운드에서 조용히 1회 호출해 서버 캐시를 미리 데웁니다.
      * 구버전 서버(404)·오프라인·타임아웃·오류는 모두 완전 무시하며 토스트·진단에 남기지 않습니다.
      */
     private fun maybePrefetchTopVideos() {
+        if (!FastStartupRules.isBackgroundPrefetchAllowed()) return
         if (listServerPrefetchDone) return
         val cfg = ServerResolverStore(this).load()
         if (!ServerResolverRules.isActive(cfg)) return

@@ -70,6 +70,15 @@ class PrefetchCacheTest {
         )
     }
 
+    // ---------------------------------------------------------------- v1.21 백그라운드 프리페치 기본 OFF
+
+    @Test
+    fun backgroundPrefetchIsOffByDefaultForServerProtection() {
+        // 1vCPU/1GB 서버 보호: 목록 POST /private-prefetch · 다음 영상 GET /private-resolve 자동 호출 0.
+        assertFalse(FastStartupRules.BACKGROUND_PREFETCH_ENABLED)
+        assertFalse(FastStartupRules.isBackgroundPrefetchAllowed())
+    }
+
     // ---------------------------------------------------------------- ExoPlayer 빠른 첫 프레임 값
 
     @Test

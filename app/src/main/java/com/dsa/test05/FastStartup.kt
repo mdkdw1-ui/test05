@@ -15,6 +15,13 @@ object FastStartupRules {
     const val BUFFER_FOR_PLAYBACK_MS = 1_000
     const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 2_000
 
+    /**
+     * v1.21: 백그라운드 자동 프리페치(목록 진입 `POST /private-prefetch`, 다음 영상 `GET /private-resolve`)
+     * 기본 OFF 스위치. 1vCPU/1GB 서버 보호를 위해 false 이면 두 경로 모두 네트워크 요청을 전혀 보내지 않습니다.
+     * (인메모리 [StreamPrefetchCache] 와 ExoPlayer 빠른 버퍼는 이 스위치와 무관하게 항상 동작합니다.)
+     */
+    const val BACKGROUND_PREFETCH_ENABLED = false
+
     /** 목록 진입 시 서버 `/private-prefetch` 로 데울 상위 영상 수. */
     const val PREFETCH_MAX_VIDEOS = 3
 
@@ -62,6 +69,9 @@ object FastStartupRules {
         "MISS" -> "MISS"
         else -> "none"
     }
+
+    /** v1.21: 백그라운드 자동 프리페치 허용 여부(기본 false → 서버 부하 0). */
+    fun isBackgroundPrefetchAllowed(): Boolean = BACKGROUND_PREFETCH_ENABLED
 
     /** 재생목록에서 다음에 재생할 영상 ID(유효한 11자 ID만). 없으면 "". */
     fun nextVideoId(playlistIds: List<String>, currentIndex: Int): String {
