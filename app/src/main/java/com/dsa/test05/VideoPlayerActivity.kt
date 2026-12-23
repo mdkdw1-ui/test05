@@ -46,6 +46,9 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -152,6 +155,14 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var lastPhoneErrorDetail = ""
     private var bgUpgradeToken = 0
     private var bgUpgradeVideoId = ""
+
+    // v1.24: 폰 추출과 병렬로 미리 시작하는 서버 해석(투기적 레이스) 상태.
+    // 폰 스트림이 재생 오류로 막히면 이미 끝나 있거나 진행 중인 서버 결과를 바로 이어받습니다.
+    private var speculativeToken = 0
+    private var speculativeVideoId = ""
+    private var speculativeOutcome: ServerResolveOutcome? = null
+    private var speculativeInFlight = false
+    private var awaitingSpeculative = false
 
     // 다음 영상 프리페치 상태(백그라운드에서 다음 영상 1개를 미리 해석해 인메모리 캐시에 저장)
     private val prefetchLock = Any()
@@ -418,6 +429,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                     if (ServerResolverRules.isActive(fallbackCfg)) {
                         loadingText.text = "서버 고화질 준비 중…"
                         toast("폰 직접 스트림이 막혀 서버로 다시 준비합니다")
+                        if (tryUseSpeculativeServer()) return
                         startStage0(
                             config = fallbackCfg,
                             videoId = currentVideoId,
@@ -785,6 +797,11 @@ class VideoPlayerActivity : AppCompatActivity() {
         // 실패/암호화/저화질이면 지체 없이 기존 서버 Stage 0 → Stage 1 → Stage 2 → 웹 폴백으로 내려갑니다.
         diagnostics = diagnostics.copy(prefetch = "MISS")
         loadingText.text = "즉시 재생 준비 중…"
+        // v1.24: 서버 해석(yt-dlp, 수십 초 가능)을 폰 추출과 동시에 시작합니다.
+        // 폰 스트림이 막혀도 서버 결과를 기다린 만큼만 남습니다.
+        if (ServerResolverRules.isActive(serverConfig)) {
+            startSpeculativeServer(serverConfig, currentVideoId)
+        }
         startPhoneInnerTube(
             videoId = currentVideoId,
             serverConfig = serverConfig,
@@ -907,6 +924,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                     // 실패 시 지체 없이 기존 서버 Stage 0(/private-resolve)으로 내려갑니다.
                     loadingText.text = "서버 고화질 준비 중…"
                     diagnostics = diagnostics.copy(stage = "0", status = "", error = "")
+                    if (tryUseSpeculativeServer()) return
                     startStage0(
                         config = serverConfig,
                         videoId = currentVideoId,
@@ -927,6 +945,73 @@ class VideoPlayerActivity : AppCompatActivity() {
     private fun cancelPhoneInnerTube() {
         awaitingPhoneIt = false
         phoneItToken++
+    }
+
+    /** 서버 해석을 폰 추출과 병렬로 미리 시작합니다(결과는 내부 값으로만 보관). */
+    private fun startSpeculativeServer(config: ServerResolverConfig, videoId: String) {
+        if (destroyed || !ServerResolverRules.isActive(config)) return
+        speculativeToken++
+        val token = speculativeToken
+        speculativeVideoId = videoId
+        speculativeOutcome = null
+        speculativeInFlight = true
+        awaitingSpeculative = false
+        val maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT
+        Thread({
+            val outcome = try {
+                PrivateResolveClient.resolve(config, videoId, maxHeight)
+            } catch (_: Exception) {
+                ServerResolveOutcome.Failure(PrivateResolveClient.STATUS_ERROR)
+            }
+            handler.post {
+                if (destroyed || token != speculativeToken || speculativeVideoId != currentVideoId) return@post
+                speculativeInFlight = false
+                speculativeOutcome = outcome
+                if (awaitingSpeculative) {
+                    awaitingSpeculative = false
+                    tryUseSpeculativeServer()
+                }
+            }
+        }, "speculative-server").start()
+    }
+
+    /**
+     * 병렬 서버 결과가 있으면 즉시 적용하고, 진행 중이면 완료를 기다리겠다고 표시합니다.
+     * 둘 다 아니면 false 를 돌려 호출자가 기존 Stage 0 를 시작하게 합니다.
+     */
+    private fun tryUseSpeculativeServer(): Boolean {
+        if (speculativeVideoId != currentVideoId) return false
+        val outcome = speculativeOutcome
+        if (outcome != null) {
+            speculativeOutcome = null
+            awaitingSpeculative = false
+            diagnostics = diagnostics.copy(stage = "0", status = "", error = "")
+            onStage0Result(
+                outcome = outcome,
+                qualitySwitch = false,
+                keepPos = pendingStartMs,
+                restorePlay = true,
+                requestedMaxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
+                fromCache = false
+            )
+            return true
+        }
+        if (speculativeInFlight) {
+            awaitingSpeculative = true
+            diagnostics = diagnostics.copy(stage = "0", status = "", error = "")
+            loadingText.text = "서버 고화질 준비 중…"
+            loadingOverlay.visibility = View.VISIBLE
+            return true
+        }
+        return false
+    }
+
+    private fun cancelSpeculativeServer() {
+        speculativeToken++
+        speculativeVideoId = ""
+        speculativeOutcome = null
+        speculativeInFlight = false
+        awaitingSpeculative = false
     }
 
     private fun startBgHdUpgrade(config: ServerResolverConfig, videoId: String) {
@@ -1130,6 +1215,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         cancelPhoneInnerTube()
         cancelStage0()
         cancelBgUpgrade()
+        cancelSpeculativeServer()
         synchronized(captureLock) {
             stage2Armed = false
             stage2Active = false
@@ -1527,16 +1613,28 @@ class VideoPlayerActivity : AppCompatActivity() {
         val headers = LinkedHashMap<String, String>()
         headers["Referer"] = captured["Referer"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com/"
         headers["Origin"] = captured["Origin"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com"
-        if (cookie.isNotBlank()) headers["Cookie"] = cookie
+        // 서명된 googlevideo URL(폰/서버)에는 쿠키를 붙이지 않습니다. 가로챈 스트림만 쿠키가 필요합니다.
+        if (cookie.isNotBlank() && selection.source == StreamSource.CAPTURED) headers["Cookie"] = cookie
         val userAgent = captured["User-Agent"]?.takeIf { it.isNotBlank() } ?: PLAYER_UA
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(5_000)
-            .setReadTimeoutMs(12_000)
+            .setConnectTimeoutMs(3_000)
+            .setReadTimeoutMs(8_000)
             .setDefaultRequestProperties(headers)
+        // 403 등 HTTP 상태 오류는 재시도해도 같은 결과라 즉시 폴백으로 넘깁니다(기본 재시도 대기가 시작을 늦춤).
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val cause = loadErrorInfo.exception
+                if (cause is HttpDataSource.InvalidResponseCodeException) return C.TIME_UNSET
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+
+            override fun getMinimumLoadableRetryCount(dataType: Int): Int = 1
+        }
         val sourceFactory = DefaultMediaSourceFactory(httpFactory)
+            .setLoadErrorHandlingPolicy(loadErrorPolicy)
 
         try {
             val source = when (selection) {

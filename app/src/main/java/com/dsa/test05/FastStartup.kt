@@ -12,7 +12,7 @@ object FastStartupRules {
     /** ExoPlayer DefaultLoadControl 버퍼 값(ms) — myplay 스타일의 빠른 첫 프레임 설정. */
     const val MIN_BUFFER_MS = 6_000
     const val MAX_BUFFER_MS = 25_000
-    const val BUFFER_FOR_PLAYBACK_MS = 350
+    const val BUFFER_FOR_PLAYBACK_MS = 250
     const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 1_200
 
     /**
@@ -24,7 +24,7 @@ object FastStartupRules {
 
     /** 폰 직접 인증 InnerTube(Stage -1) 프리페치: 서버 부하 0 이므로 기본 ON. */
     const val PHONE_PREFETCH_ENABLED = true
-    const val PHONE_PREFETCH_MAX_VIDEOS = 3
+    const val PHONE_PREFETCH_MAX_VIDEOS = 6
 
     /** 목록 진입 시 서버 `/private-prefetch` 로 데울 상위 영상 수. */
     const val PREFETCH_MAX_VIDEOS = 3

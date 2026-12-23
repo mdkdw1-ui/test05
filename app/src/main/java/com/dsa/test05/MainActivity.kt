@@ -557,8 +557,10 @@ class MainActivity : AppCompatActivity() {
                 if (cookie.isNotBlank()) {
                     listPhonePrefetchDone = true
                     val maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT
-                    Thread({
-                        for (id in topIds) {
+                    // v1.24: 상위 6개를 3개 스레드로 병렬 프리페치해 목록에서 바로 눌러도 캐시가 차 있게 합니다.
+                    val pool = java.util.concurrent.Executors.newFixedThreadPool(3)
+                    for (id in topIds) {
+                        pool.execute {
                             try {
                                 if (StreamPrefetchCache.containsFresh(id, maxHeight, System.currentTimeMillis())) continue
                                 val outcome = PhoneInnerTubeResolver.resolve(id, cookie, decipher = EjsWebViewCipherDecipher)
@@ -569,7 +571,8 @@ class MainActivity : AppCompatActivity() {
                                 // 조용히 무시: 프리페치 실패는 목록·재생 흐름에 영향을 주지 않습니다.
                             }
                         }
-                    }, "list-phone-prefetch").start()
+                    }
+                    pool.shutdown()
                 }
             }
         }
