@@ -150,6 +150,8 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var phoneItToken = 0
     private var phonePlaybackFailed = false
     private var lastPhoneErrorDetail = ""
+    private var bgUpgradeToken = 0
+    private var bgUpgradeVideoId = ""
 
     // 다음 영상 프리페치 상태(백그라운드에서 다음 영상 1개를 미리 해석해 인메모리 캐시에 저장)
     private val prefetchLock = Any()
@@ -703,6 +705,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         stage0PlaybackFailed = false
         phonePlaybackFailed = false
         lastPhoneErrorDetail = ""
+        cancelBgUpgrade()
         lastSourceText = ""
         resetStage2State()
         captureCounter.set(0)
@@ -752,6 +755,9 @@ class VideoPlayerActivity : AppCompatActivity() {
                 )
                 loadingText.text = "즉시 재생 준비 중…"
                 applySelection(cached.selection, pendingStartMs, announceResume = true)
+                if (cached.height < PhoneInnerTubeResolver.MIN_HD_HEIGHT && ServerResolverRules.isActive(serverConfig)) {
+                    startBgHdUpgrade(serverConfig, currentVideoId)
+                }
                 return
             }
             // v1.20: 프리페치 캐시 히트 → 서버 대기 없이 0.01초 즉시 ExoPlayer 재생!
@@ -862,8 +868,8 @@ class VideoPlayerActivity : AppCompatActivity() {
                     maxAvailHeight = outcome.qualities.maxOfOrNull { it.height } ?: outcome.height,
                     phoneIT = diag
                 )
-                if (!qualitySwitch && preferHeight == null) {
-                    // 성공 결과도 인메모리 캐시에 저장해 뒤로 가기·재시청을 즉시 재생으로 만듭니다.
+                if (!qualitySwitch && preferHeight == null && outcome.height >= PhoneInnerTubeResolver.MIN_HD_HEIGHT) {
+                    // HD 성공 결과만 인메모리 캐시에 저장해 뒤로 가기·재시청을 즉시 HD 재생으로 만듭니다.
                     StreamPrefetchCache.put(
                         currentVideoId,
                         ServerResolverRules.DEFAULT_MAX_HEIGHT,
@@ -877,6 +883,10 @@ class VideoPlayerActivity : AppCompatActivity() {
                     toast("화질 변경 · ${selection.qualityLabel} (폰 직접 인증)")
                 } else {
                     applySelection(selection, keepPos, announceResume = true)
+                    if (outcome.height < PhoneInnerTubeResolver.MIN_HD_HEIGHT && ServerResolverRules.isActive(serverConfig)) {
+                        // 360p 로 즉시 재생을 시작하고, 뒤에서 조용히 서버 HD(720p/1080p)로 업그레이드합니다.
+                        startBgHdUpgrade(serverConfig, currentVideoId)
+                    }
                 }
             }
             is PhoneInnerTubeOutcome.Failure -> {
@@ -916,6 +926,41 @@ class VideoPlayerActivity : AppCompatActivity() {
     private fun cancelPhoneInnerTube() {
         awaitingPhoneIt = false
         phoneItToken++
+    }
+
+    private fun startBgHdUpgrade(config: ServerResolverConfig, videoId: String) {
+        if (destroyed || !ServerResolverRules.isActive(config)) return
+        bgUpgradeToken++
+        val token = bgUpgradeToken
+        bgUpgradeVideoId = videoId
+        val maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT
+        Thread({
+            val outcome = try {
+                PrivateResolveClient.resolve(config, videoId, maxHeight)
+            } catch (_: Exception) {
+                return@Thread
+            }
+            if (outcome !is ServerResolveOutcome.Success) return@Thread
+            StreamPrefetchCache.put(videoId, maxHeight, outcome, System.currentTimeMillis())
+            handler.post {
+                if (destroyed || token != bgUpgradeToken || bgUpgradeVideoId != currentVideoId) return@post
+                val cur = currentSelection ?: return@post
+                if (cur.source != StreamSource.PHONE || outcome.height <= cur.height) return@post
+                val keepPos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                val wasPlaying = try { player?.playWhenReady ?: true } catch (_: Exception) { true }
+                diagnostics = diagnostics.copy(
+                    maxAvailHeight = maxOf(diagnostics.maxAvailHeight, outcome.qualities.maxOfOrNull { it.height } ?: outcome.height)
+                )
+                applySelection(outcome.selection, keepPos, announceResume = false, showLoading = false)
+                player?.playWhenReady = wasPlaying
+                toast("고화질(${outcome.qualityLabel})로 전환했습니다")
+            }
+        }, "bg-hd-upgrade").start()
+    }
+
+    private fun cancelBgUpgrade() {
+        bgUpgradeToken++
+        bgUpgradeVideoId = ""
     }
 
     // ---------------------------------------------------------------- Stage 0 (서버 yt-dlp)
@@ -1083,6 +1128,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         extractToken++
         cancelPhoneInnerTube()
         cancelStage0()
+        cancelBgUpgrade()
         synchronized(captureLock) {
             stage2Armed = false
             stage2Active = false
@@ -1456,12 +1502,19 @@ class VideoPlayerActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun applySelection(selection: StreamSelection, startAtMs: Long, announceResume: Boolean) {
+    private fun applySelection(
+        selection: StreamSelection,
+        startAtMs: Long,
+        announceResume: Boolean,
+        showLoading: Boolean = true
+    ) {
         val exo = player ?: return
         if (destroyed) return
         currentSelection = selection
-        loadingText.text = "고화질 재생 준비 중…"
-        loadingOverlay.visibility = View.VISIBLE
+        if (showLoading) {
+            loadingText.text = "고화질 재생 준비 중…"
+            loadingOverlay.visibility = View.VISIBLE
+        }
 
         val cookie = readYouTubeCookieHeader()
         val captured = when (selection.source) {

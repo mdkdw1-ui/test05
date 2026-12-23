@@ -120,10 +120,12 @@ private object UrlConnectionNewPipeDownloader : Downloader() {
 /**
  * InnerTube JSON 에서 최고 화질 비디오(+오디오) 또는 progressive 1~2개만 골라
  * 필요한 경우에만 로컬 복호화(signatureCipher + n 파라미터)를 수행합니다.
- * 실패 시 안전한 고정 진단 토큰(detail)만 담아 반환합니다(쿠키·URL·스택트레이스 없음).
+ * - HD(>=720p)가 우선이며, preferHeight == null 일 때 HD가 없으면 360p+ 로 즉시 시작합니다.
+ *   (호출부가 백그라운드에서 서버 HD 업그레이드를 이어서 수행합니다.)
  */
 object PhoneCipherHelper {
 
+    private const val MIN_INSTANT_HEIGHT = 360
     private val N_PARAM_REGEX = Regex("[?&]n=[^&]+")
 
     private data class CipherFormat(
@@ -179,18 +181,20 @@ object PhoneCipherHelper {
         var sabrSkipped = 0
         sabrSkipped += parseArray(sd.optJSONArray("formats"), all, muxedHint = true)
         sabrSkipped += parseArray(sd.optJSONArray("adaptiveFormats"), all, muxedHint = false)
-        if (all.isEmpty()) return fail(if (sabrSkipped > 0) "SABR_ALL" else "NO_FMT")
+        if (all.isEmpty()) return fail(if (sabrSkipped > 0) "SABR_ALL_$sabrSkipped" else "NO_FMT")
 
         val rawMaxVideoH = all.filter { it.isVideo }.maxOfOrNull { it.height } ?: 0
+        val minAllowed = if (preferHeight != null) PhoneInnerTubeResolver.MIN_HD_HEIGHT else MIN_INSTANT_HEIGHT
+
         val adaptiveVideos = all.filter {
             it.isVideo && !it.isMuxed &&
-                it.height in PhoneInnerTubeResolver.MIN_HD_HEIGHT..PhoneInnerTubeResolver.MAX_HEIGHT_CAP &&
+                it.height in minAllowed..PhoneInnerTubeResolver.MAX_HEIGHT_CAP &&
                 CapturedStreamRules.isSupportedVideoCodec(it.codec)
         }.sortedWith(VIDEO_ORDER)
 
         val progressiveVideos = all.filter {
             it.isVideo && it.isMuxed &&
-                it.height in PhoneInnerTubeResolver.MIN_HD_HEIGHT..PhoneInnerTubeResolver.MAX_HEIGHT_CAP &&
+                it.height in minAllowed..PhoneInnerTubeResolver.MAX_HEIGHT_CAP &&
                 CapturedStreamRules.isSupportedVideoCodec(it.codec)
         }.sortedWith(VIDEO_ORDER)
 
@@ -199,7 +203,10 @@ object PhoneCipherHelper {
         }.sortedWith(AUDIO_ORDER)
 
         val allVideos = (adaptiveVideos + progressiveVideos).sortedWith(VIDEO_ORDER)
-        if (allVideos.isEmpty()) return fail("NO_HD_$rawMaxVideoH")
+        if (allVideos.isEmpty()) {
+            val suf = if (sabrSkipped > 0) "_S$sabrSkipped" else ""
+            return fail("NO_HD_${rawMaxVideoH}$suf")
+        }
 
         val qualities = LinkedHashMap<Int, QualityOption>()
         for (v in allVideos) {

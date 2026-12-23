@@ -359,24 +359,50 @@ object PhoneInnerTubeResolver {
         }
         winner.get()?.let { return it }
         if (decipher != null && cipherCandidates.isNotEmpty()) {
-            var lastDetail = "DECIPHER_ERR"
-            var lastClient = ""
-            for ((body, client) in cipherCandidates) {
+            val ordered = cipherCandidates.sortedBy { c ->
+                when (c.second.clientName) {
+                    "TVHTML5" -> 0
+                    "WEB" -> 1
+                    "MWEB" -> 2
+                    else -> 3
+                }
+            }
+            var fallbackSuccess: PhoneInnerTubeOutcome.Success? = null
+            var bestDetail = "DECIPHER_ERR"
+            var bestClient = ""
+            var bestRank = 99
+            for ((body, client) in ordered) {
                 val solved = PhoneCipherHelper.selectAndDecipher(
                     body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher
                 )
-                if (solved is PhoneInnerTubeOutcome.Success) return solved
+                if (solved is PhoneInnerTubeOutcome.Success) {
+                    if (solved.height >= MIN_HD_HEIGHT) return solved
+                    if (fallbackSuccess == null || solved.height > fallbackSuccess.height) {
+                        fallbackSuccess = solved
+                    }
+                    continue
+                }
                 if (solved is PhoneInnerTubeOutcome.Failure && solved.detail.isNotBlank()) {
-                    lastDetail = solved.detail
-                    lastClient = solved.client
+                    val rank = when {
+                        solved.detail.startsWith("V_") || solved.detail.startsWith("A_") || solved.detail.startsWith("P_") -> 0
+                        solved.detail.startsWith("NO_HD_") -> 1
+                        solved.detail.startsWith("SABR_") -> 2
+                        else -> 3
+                    }
+                    if (rank < bestRank) {
+                        bestRank = rank
+                        bestDetail = solved.detail
+                        bestClient = solved.client
+                    }
                 }
             }
+            fallbackSuccess?.let { return it.copy(elapsedMs = elapsed(startMs, clock())) }
             val best = failures.minByOrNull { failurePriority(it.status) }
             return (best ?: PhoneInnerTubeOutcome.Failure(STATUS_CIPHER_ONLY, elapsed(startMs, clock())))
                 .copy(
                     elapsedMs = elapsed(startMs, clock()),
-                    client = lastClient.ifBlank { best?.client.orEmpty() },
-                    detail = lastDetail
+                    client = bestClient.ifBlank { best?.client.orEmpty() },
+                    detail = bestDetail
                 )
         }
         return failures.minByOrNull { failurePriority(it.status) }
