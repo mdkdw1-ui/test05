@@ -56,7 +56,7 @@ private object UrlConnectionNewPipeDownloader : Downloader() {
 
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 12_000
-    private const val MAX_BODY_CHARS = 8 * 1024 * 1024 // base.js(약 2~3MB) 충분 수용
+    private const val MAX_BODY_CHARS = 8 * 1024 * 1024
     private const val DEFAULT_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -75,12 +75,9 @@ private object UrlConnectionNewPipeDownloader : Downloader() {
         return try {
             var hasUa = false
             for ((k, values) in request.headers()) {
-                // Accept-Encoding 을 수동 지정하면 HttpURLConnection 자동 gzip 해제가 꺼집니다.
                 if (k.equals("accept-encoding", ignoreCase = true)) continue
                 if (k.equals("user-agent", ignoreCase = true)) hasUa = true
-                for (v in values) {
-                    conn.addRequestProperty(k, v)
-                }
+                for (v in values) conn.addRequestProperty(k, v)
             }
             if (!hasUa) conn.setRequestProperty("User-Agent", DEFAULT_UA)
 
@@ -123,6 +120,7 @@ private object UrlConnectionNewPipeDownloader : Downloader() {
 /**
  * InnerTube JSON 에서 최고 화질 비디오(+오디오) 또는 progressive 1~2개만 골라
  * 필요한 경우에만 로컬 복호화(signatureCipher + n 파라미터)를 수행합니다.
+ * 실패 시 안전한 고정 진단 토큰(detail)만 담아 반환합니다(쿠키·URL·스택트레이스 없음).
  */
 object PhoneCipherHelper {
 
@@ -160,18 +158,30 @@ object PhoneCipherHelper {
         preferHeight: Int?,
         elapsedMs: Long,
         decipher: PhoneCipherDecipher
-    ): PhoneInnerTubeOutcome? {
-        if (!YouTubeParser.isValidVideoId(videoId)) return null
-        val sd = try {
-            JSONObject(body).optJSONObject("streamingData") ?: return null
-        } catch (_: Exception) {
-            return null
-        }
-        val all = ArrayList<CipherFormat>()
-        parseArray(sd.optJSONArray("formats"), all, muxedHint = true)
-        parseArray(sd.optJSONArray("adaptiveFormats"), all, muxedHint = false)
-        if (all.isEmpty()) return null
+    ): PhoneInnerTubeOutcome {
+        fun fail(detail: String): PhoneInnerTubeOutcome.Failure =
+            PhoneInnerTubeOutcome.Failure(
+                PhoneInnerTubeResolver.STATUS_CIPHER_ONLY,
+                elapsedMs,
+                200,
+                client.clientName,
+                detail
+            )
 
+        if (!YouTubeParser.isValidVideoId(videoId)) return fail("BAD_ID")
+        val sd = try {
+            JSONObject(body).optJSONObject("streamingData") ?: return fail("NO_SD")
+        } catch (_: Exception) {
+            return fail("BAD_JSON")
+        }
+
+        val all = ArrayList<CipherFormat>()
+        var sabrSkipped = 0
+        sabrSkipped += parseArray(sd.optJSONArray("formats"), all, muxedHint = true)
+        sabrSkipped += parseArray(sd.optJSONArray("adaptiveFormats"), all, muxedHint = false)
+        if (all.isEmpty()) return fail(if (sabrSkipped > 0) "SABR_ALL" else "NO_FMT")
+
+        val rawMaxVideoH = all.filter { it.isVideo }.maxOfOrNull { it.height } ?: 0
         val adaptiveVideos = all.filter {
             it.isVideo && !it.isMuxed &&
                 it.height in PhoneInnerTubeResolver.MIN_HD_HEIGHT..PhoneInnerTubeResolver.MAX_HEIGHT_CAP &&
@@ -189,7 +199,7 @@ object PhoneCipherHelper {
         }.sortedWith(AUDIO_ORDER)
 
         val allVideos = (adaptiveVideos + progressiveVideos).sortedWith(VIDEO_ORDER)
-        if (allVideos.isEmpty()) return null
+        if (allVideos.isEmpty()) return fail("NO_HD_$rawMaxVideoH")
 
         val qualities = LinkedHashMap<Int, QualityOption>()
         for (v in allVideos) {
@@ -199,7 +209,7 @@ object PhoneCipherHelper {
         }
         val autoBest = allVideos.first()
         val chosenVideo = if (preferHeight != null) {
-            allVideos.firstOrNull { it.height == preferHeight } ?: return null
+            allVideos.firstOrNull { it.height == preferHeight } ?: return fail("NO_PREF")
         } else {
             autoBest
         }
@@ -214,43 +224,42 @@ object PhoneCipherHelper {
 
         val selection: StreamSelection
         val kind: String
-        try {
-            if (!chosenVideo.isMuxed && audios.isNotEmpty()) {
-                val chosenAudio = audios.first()
-                val videoUrl = resolveFormatUrl(chosenVideo, videoId, decipher) ?: return null
-                val audioUrl = resolveFormatUrl(chosenAudio, videoId, decipher) ?: return null
-                selection = StreamSelection.Merged(
-                    videoUrl = videoUrl,
-                    audioUrl = audioUrl,
-                    height = chosenVideo.height,
-                    qualityLabel = chosenVideo.qualityLabel.ifBlank { "${chosenVideo.height}p" },
-                    videoCodec = chosenVideo.codec,
-                    audioCodec = chosenAudio.codec,
-                    qualities = qualities.values.toList(),
-                    autoHeight = autoBest.height,
-                    autoLabel = autoBest.qualityLabel.ifBlank { "${autoBest.height}p" },
-                    source = StreamSource.PHONE,
-                    httpHeaders = headers
-                )
-                kind = PhoneInnerTubeResolver.KIND_MERGED
-            } else {
-                val prog = if (chosenVideo.isMuxed) chosenVideo else (progressiveVideos.firstOrNull() ?: return null)
-                val url = resolveFormatUrl(prog, videoId, decipher) ?: return null
-                selection = StreamSelection.Progressive(
-                    url = url,
-                    height = prog.height,
-                    qualityLabel = prog.qualityLabel.ifBlank { "${prog.height}p" },
-                    codec = prog.codec,
-                    qualities = qualities.values.toList(),
-                    autoHeight = autoBest.height,
-                    autoLabel = autoBest.qualityLabel.ifBlank { "${autoBest.height}p" },
-                    source = StreamSource.PHONE,
-                    httpHeaders = headers
-                )
-                kind = PhoneInnerTubeResolver.KIND_PROGRESSIVE
-            }
-        } catch (_: Exception) {
-            return null
+        if (!chosenVideo.isMuxed && audios.isNotEmpty()) {
+            val chosenAudio = audios.first()
+            val vRes = resolveFormatUrl(chosenVideo, videoId, decipher)
+            if (vRes.second != null) return fail("V_${vRes.second}")
+            val aRes = resolveFormatUrl(chosenAudio, videoId, decipher)
+            if (aRes.second != null) return fail("A_${aRes.second}")
+            selection = StreamSelection.Merged(
+                videoUrl = vRes.first!!,
+                audioUrl = aRes.first!!,
+                height = chosenVideo.height,
+                qualityLabel = chosenVideo.qualityLabel.ifBlank { "${chosenVideo.height}p" },
+                videoCodec = chosenVideo.codec,
+                audioCodec = chosenAudio.codec,
+                qualities = qualities.values.toList(),
+                autoHeight = autoBest.height,
+                autoLabel = autoBest.qualityLabel.ifBlank { "${autoBest.height}p" },
+                source = StreamSource.PHONE,
+                httpHeaders = headers
+            )
+            kind = PhoneInnerTubeResolver.KIND_MERGED
+        } else {
+            val prog = if (chosenVideo.isMuxed) chosenVideo else (progressiveVideos.firstOrNull() ?: return fail("NO_AUD"))
+            val pRes = resolveFormatUrl(prog, videoId, decipher)
+            if (pRes.second != null) return fail("P_${pRes.second}")
+            selection = StreamSelection.Progressive(
+                url = pRes.first!!,
+                height = prog.height,
+                qualityLabel = prog.qualityLabel.ifBlank { "${prog.height}p" },
+                codec = prog.codec,
+                qualities = qualities.values.toList(),
+                autoHeight = autoBest.height,
+                autoLabel = autoBest.qualityLabel.ifBlank { "${autoBest.height}p" },
+                source = StreamSource.PHONE,
+                httpHeaders = headers
+            )
+            kind = PhoneInnerTubeResolver.KIND_PROGRESSIVE
         }
 
         return PhoneInnerTubeOutcome.Success(
@@ -269,24 +278,55 @@ object PhoneCipherHelper {
         fmt: CipherFormat,
         videoId: String,
         decipher: PhoneCipherDecipher
-    ): String? {
+    ): Pair<String?, String?> {
         var url = fmt.rawUrl
         if (fmt.cipherS.isNotEmpty()) {
-            val sig = decipher.deobfuscateSignature(videoId, fmt.cipherS)
-            if (sig.isBlank()) return null
+            val sig = try {
+                decipher.deobfuscateSignature(videoId, fmt.cipherS)
+            } catch (t: Throwable) {
+                return null to shortErr("S", t)
+            }
+            if (sig.isBlank()) return null to "S_EMPTY"
             val sep = if (url.contains('?')) '&' else '?'
             val sp = URLEncoder.encode(fmt.cipherSp.ifBlank { "signature" }, "UTF-8")
             val encSig = URLEncoder.encode(sig, "UTF-8")
             url = "$url$sep$sp=$encSig"
         }
         if (N_PARAM_REGEX.containsMatchIn(url)) {
-            url = decipher.deobfuscateThrottling(videoId, url)
+            url = try {
+                decipher.deobfuscateThrottling(videoId, url)
+            } catch (t: Throwable) {
+                return null to shortErr("N", t)
+            }
         }
-        return if (url.startsWith("https://", true) || url.startsWith("http://", true)) url else null
+        return if (url.startsWith("https://", true) || url.startsWith("http://", true)) {
+            url to null
+        } else {
+            null to "BAD_URL"
+        }
     }
 
-    private fun parseArray(arr: JSONArray?, out: MutableList<CipherFormat>, muxedHint: Boolean) {
-        if (arr == null) return
+    private fun shortErr(prefix: String, t: Throwable): String {
+        val raw = t::class.java.simpleName.ifBlank { "Err" }
+        val short = when {
+            raw.contains("Parsing", true) -> "Parse"
+            raw.contains("Extraction", true) -> "Extr"
+            raw.contains("ReCaptcha", true) -> "Cap"
+            raw.contains("ContentNotAvailable", true) -> "NA"
+            raw.contains("SignIn", true) -> "Login"
+            raw.contains("NoClassDef", true) -> "NoCls"
+            raw.contains("NoSuchMethod", true) -> "NoMtd"
+            raw.contains("IOException", true) -> "IO"
+            raw.contains("Timeout", true) -> "Time"
+            raw.contains("NullPointer", true) -> "NPE"
+            else -> raw.take(8)
+        }
+        return CapturedStreamRules.sanitizeToken("${prefix}_$short", 14)
+    }
+
+    private fun parseArray(arr: JSONArray?, out: MutableList<CipherFormat>, muxedHint: Boolean): Int {
+        if (arr == null) return 0
+        var sabrCount = 0
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val mime = obj.optString("mimeType", "")
@@ -302,7 +342,10 @@ object PhoneCipherHelper {
 
             val plain = obj.optString("url", "")
             if (plain.startsWith("https://", true) || plain.startsWith("http://", true)) {
-                if (CapturedStreamRules.isSabrOrUmp(plain)) continue
+                if (CapturedStreamRules.isSabrOrUmp(plain)) {
+                    sabrCount++
+                    continue
+                }
                 out.add(CipherFormat(itag, plain, "", "", isVideo, isAudio, isMuxed, height, bitrate, label, codec))
                 continue
             }
@@ -313,9 +356,13 @@ object PhoneCipherHelper {
             val s = params["s"].orEmpty()
             val sp = params["sp"].orEmpty().ifBlank { "signature" }
             if (!rawUrl.startsWith("https://", true) && !rawUrl.startsWith("http://", true)) continue
-            if (CapturedStreamRules.isSabrOrUmp(rawUrl)) continue
+            if (CapturedStreamRules.isSabrOrUmp(rawUrl)) {
+                sabrCount++
+                continue
+            }
             out.add(CipherFormat(itag, rawUrl, s, sp, isVideo, isAudio, isMuxed, height, bitrate, label, codec))
         }
+        return sabrCount
     }
 
     private fun parseQuery(qs: String): Map<String, String> {

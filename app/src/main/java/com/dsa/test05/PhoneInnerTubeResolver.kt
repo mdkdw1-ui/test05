@@ -359,15 +359,25 @@ object PhoneInnerTubeResolver {
         }
         winner.get()?.let { return it }
         if (decipher != null && cipherCandidates.isNotEmpty()) {
+            var lastDetail = "DECIPHER_ERR"
+            var lastClient = ""
             for ((body, client) in cipherCandidates) {
                 val solved = PhoneCipherHelper.selectAndDecipher(
                     body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher
                 )
                 if (solved is PhoneInnerTubeOutcome.Success) return solved
+                if (solved is PhoneInnerTubeOutcome.Failure && solved.detail.isNotBlank()) {
+                    lastDetail = solved.detail
+                    lastClient = solved.client
+                }
             }
             val best = failures.minByOrNull { failurePriority(it.status) }
             return (best ?: PhoneInnerTubeOutcome.Failure(STATUS_CIPHER_ONLY, elapsed(startMs, clock())))
-                .copy(elapsedMs = elapsed(startMs, clock()), detail = "DECIPHER_ERR")
+                .copy(
+                    elapsedMs = elapsed(startMs, clock()),
+                    client = lastClient.ifBlank { best?.client.orEmpty() },
+                    detail = lastDetail
+                )
         }
         return failures.minByOrNull { failurePriority(it.status) }
             ?: PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()))
