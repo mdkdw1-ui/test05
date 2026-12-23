@@ -167,6 +167,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        EjsWebViewCipherDecipher.init(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
@@ -560,7 +561,7 @@ class MainActivity : AppCompatActivity() {
                         for (id in topIds) {
                             try {
                                 if (StreamPrefetchCache.containsFresh(id, maxHeight, System.currentTimeMillis())) continue
-                                val outcome = PhoneInnerTubeResolver.resolve(id, cookie, decipher = NewPipeCipherDecipher)
+                                val outcome = PhoneInnerTubeResolver.resolve(id, cookie, decipher = EjsWebViewCipherDecipher)
                                 if (outcome is PhoneInnerTubeOutcome.Success) {
                                     StreamPrefetchCache.put(id, maxHeight, outcome.toServerSuccess(), System.currentTimeMillis())
                                 }

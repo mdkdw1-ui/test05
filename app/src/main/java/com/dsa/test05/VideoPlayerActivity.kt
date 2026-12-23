@@ -170,6 +170,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        EjsWebViewCipherDecipher.init(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.TRANSPARENT
@@ -829,7 +830,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         }
         Thread({
             val outcome = try {
-                PhoneInnerTubeResolver.resolve(videoId, cookie, preferHeight = preferHeight, decipher = NewPipeCipherDecipher)
+                PhoneInnerTubeResolver.resolve(videoId, cookie, preferHeight = preferHeight, decipher = EjsWebViewCipherDecipher)
             } catch (_: Exception) {
                 PhoneInnerTubeOutcome.Failure(PhoneInnerTubeResolver.STATUS_ERROR, 0L)
             }
@@ -1613,7 +1614,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         Thread({
             try {
                 if (cookie.isNotBlank()) {
-                    val phoneOutcome = PhoneInnerTubeResolver.resolve(nextId, cookie, decipher = NewPipeCipherDecipher)
+                    val phoneOutcome = PhoneInnerTubeResolver.resolve(nextId, cookie, decipher = EjsWebViewCipherDecipher)
                     if (phoneOutcome is PhoneInnerTubeOutcome.Success) {
                         StreamPrefetchCache.put(nextId, maxHeight, phoneOutcome.toServerSuccess(), System.currentTimeMillis())
                         return@Thread
@@ -1940,9 +1941,9 @@ class VideoPlayerActivity : AppCompatActivity() {
         hideControls()
         noticeText.text = policy.messageFor(trigger)
         noticeOverlay.visibility = View.VISIBLE
-        toast("유튜브 앱 전환 · ${diagnostics.status.ifBlank { trigger.name }}")
+        toast("인앱 유튜브 웹 전환 · ${diagnostics.status.ifBlank { trigger.name }}")
         handler.postDelayed({
-            if (!destroyed && !openInYouTubeApp()) openWebInternal()
+            if (!destroyed) openWebInternal()
         }, FALLBACK_DELAY_MS)
     }
 
