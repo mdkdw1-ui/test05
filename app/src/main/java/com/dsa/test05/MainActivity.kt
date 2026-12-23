@@ -562,10 +562,11 @@ class MainActivity : AppCompatActivity() {
                     for (id in topIds) {
                         pool.execute {
                             try {
-                                if (StreamPrefetchCache.containsFresh(id, maxHeight, System.currentTimeMillis())) continue
+                                if (!StreamPrefetchCache.containsFresh(id, maxHeight, System.currentTimeMillis())) {
                                 val outcome = PhoneInnerTubeResolver.resolve(id, cookie, decipher = EjsWebViewCipherDecipher)
                                 if (outcome is PhoneInnerTubeOutcome.Success) {
                                     StreamPrefetchCache.put(id, maxHeight, outcome.toServerSuccess(), System.currentTimeMillis())
+                                }
                                 }
                             } catch (_: Exception) {
                                 // 조용히 무시: 프리페치 실패는 목록·재생 흐름에 영향을 주지 않습니다.
