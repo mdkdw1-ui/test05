@@ -325,10 +325,10 @@ object PhoneInnerTubeResolver {
         val winner = AtomicReference<PhoneInnerTubeOutcome.Success?>(null)
         val failures = ConcurrentLinkedQueue<PhoneInnerTubeOutcome.Failure>()
         val cipherCandidates = ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>()
-        val remainingTasks = AtomicInteger(CLIENTS.size)
+        val remainingTasks = AtomicInteger(RESOLVE_CLIENTS.size)
         val done = CountDownLatch(1)
         val seq = AtomicInteger(0)
-        val executor = Executors.newFixedThreadPool(CLIENTS.size) { r ->
+        val executor = Executors.newFixedThreadPool(RESOLVE_CLIENTS.size) { r ->
             Thread(r, "phone-it-${seq.incrementAndGet()}").apply { isDaemon = true }
         }
         try {
