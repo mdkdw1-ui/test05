@@ -272,7 +272,7 @@ class PrivateResolveClientTest {
         )
         assertEquals(mapOf("X-API-Key" to token), seenHeaders)
         assertEquals(8000, seenConnect)
-        assertEquals(28000, seenRead)
+        assertEquals(65000, seenRead)
         assertEquals(StreamSource.SERVER, (o as ServerResolveOutcome.Success).selection.source)
     }
 

@@ -79,7 +79,7 @@ data class CookieUploadResult(
 /**
  * myapi `GET /private-resolve?video_id=<11자>&max_height=<높이>` Stage 0 클라이언트.
  *
- * - 요청: `X-API-Key: {token}`, connect 8초 / read 28초
+ * - 요청: `X-API-Key: {token}`, connect 8초 / read 65초 (서버 60초 타임아웃 + 5초 여유)
  * - 응답 JSON 계약:
  *   `{ok, videoId, height, qualityLabel, kind("merged"|"progressive"), videoUrl, audioUrl, httpHeaders, qualities}`
  * - 실패(401/503/COOKIE_REQUIRED/YTDLP_ERROR/손상 JSON/타임아웃/네트워크 오류)는 모두
@@ -88,7 +88,7 @@ data class CookieUploadResult(
 object PrivateResolveClient {
 
     const val CONNECT_TIMEOUT_MS = 8_000
-    const val READ_TIMEOUT_MS = 28_000
+    const val READ_TIMEOUT_MS = 65_000
     const val TEST_CONNECT_TIMEOUT_MS = 8_000
     const val TEST_READ_TIMEOUT_MS = 8_000
     const val UPLOAD_CONNECT_TIMEOUT_MS = 8_000
@@ -484,7 +484,7 @@ object UrlConnectionServerFetcher : ServerHttpFetcher {
                 instanceFollowRedirects = true
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "test05-android/1.17")
+                setRequestProperty("User-Agent", "test05-android/1.18")
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
             conn = c
@@ -545,7 +545,7 @@ object UrlConnectionServerPoster : ServerHttpPoster {
                 doOutput = true
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "test05-android/1.17")
+                setRequestProperty("User-Agent", "test05-android/1.18")
                 setRequestProperty(PrivateResolveClient.HEADER_CONTENT_TYPE, PrivateResolveClient.CONTENT_TYPE_JSON_UTF8)
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
