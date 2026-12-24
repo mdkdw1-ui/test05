@@ -45,6 +45,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import java.net.URL
@@ -154,7 +155,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var awaitingPhoneIt = false
     private var phoneItToken = 0
     private var phonePlaybackFailed = false
-    private var phoneForceNoCookie = false
+    private var phoneForceNoCookie = true
     private var phoneTriedCookieToggle = false
     private var phoneTriedFreshSts = false
     private var lastPhoneErrorDetail = ""
@@ -1613,10 +1614,34 @@ class VideoPlayerActivity : AppCompatActivity() {
                     try { conn?.disconnect() } catch (_: Exception) {}
                 }
             }
-            val r1 = probe("plain", useHdr = false, useCookie = false)
-            val r2 = probe("hdr", useHdr = true, useCookie = false)
-            val r3 = probe("ck", useHdr = true, useCookie = true)
-            PlaybackDebugLog.add("PROBE", "track=$track $r1 $r2 $r3")
+            fun probeCustom(mode: String, rangeHdr: String?, aeHdr: String?): String {
+                var conn: HttpURLConnection? = null
+                return try {
+                    conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        instanceFollowRedirects = false
+                        connectTimeout = 2_500
+                        readTimeout = 2_500
+                        if (rangeHdr != null) setRequestProperty("Range", rangeHdr)
+                        if (aeHdr != null) setRequestProperty("Accept-Encoding", aeHdr)
+                        setRequestProperty("User-Agent", ua)
+                        setRequestProperty("Origin", origin)
+                        setRequestProperty("Referer", referer)
+                    }
+                    val code = conn.responseCode
+                    val ct = conn.getHeaderField("Content-Type").orEmpty().take(12)
+                    "$mode=$code($ct)"
+                } catch (e: Exception) {
+                    "$mode=ERR_${e.javaClass.simpleName.take(8)}"
+                } finally {
+                    try { conn?.disconnect() } catch (_: Exception) {}
+                }
+            }
+            val r1 = probeCustom("r1b", "bytes=0-1", null)
+            val r2 = probeCustom("r2m", "bytes=0-2097151", null)
+            val r3 = probeCustom("noR", null, null)
+            val r4 = probeCustom("aeId", "bytes=0-1", "identity")
+            PlaybackDebugLog.add("PROBE", "track=$track $r1 $r2 $r3 $r4")
         }, "probe-403").start()
     }
 
@@ -1655,12 +1680,16 @@ class VideoPlayerActivity : AppCompatActivity() {
         PlaybackDebugLog.add("APPLY", "src=${selection.source} h=${selection.height} sendCookie=$sendCookie origin=${headers["Origin"]} ref=${headers["Referer"]}")
         val userAgent = captured["User-Agent"]?.takeIf { it.isNotBlank() } ?: PLAYER_UA
 
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(userAgent)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(5_000)
-            .setReadTimeoutMs(12_000)
-            .setDefaultRequestProperties(headers)
+        val httpFactory: DataSource.Factory = if (selection.source == StreamSource.PHONE || selection.source == StreamSource.SERVER) {
+            PhoneRangeDataSource.Factory(userAgent, headers)
+        } else {
+            DefaultHttpDataSource.Factory()
+                .setUserAgent(userAgent)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(5_000)
+                .setReadTimeoutMs(12_000)
+                .setDefaultRequestProperties(headers)
+        }
         val fastErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                 var err: Throwable? = loadErrorInfo.exception
