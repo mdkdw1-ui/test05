@@ -161,6 +161,10 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var lastPhoneErrorDetail = ""
     private var bgUpgradeToken = 0
     private var bgUpgradeVideoId = ""
+    @Volatile private var bgSrvVideoId = ""
+    @Volatile private var bgSrvOutcome: ServerResolveOutcome.Success? = null
+    @Volatile private var bgSrvInFlightId = ""
+    @Volatile private var bgSrvWaiting = false
 
     // 다음 영상 프리페치 상태(백그라운드에서 다음 영상 1개를 미리 해석해 인메모리 캐시에 저장)
     private val prefetchLock = Any()
@@ -830,7 +834,7 @@ class VideoPlayerActivity : AppCompatActivity() {
             ServerResolverRules.DEFAULT_MAX_HEIGHT,
             nowMs
         )
-        if (cached != null && !(cached.selection.source == StreamSource.PHONE && ServerResolverRules.isActive(serverConfig))) {
+        if (cached != null) {
             if (cached.selection.source == StreamSource.PHONE) {
                 // v1.22: 폰 직접 인증 InnerTube 성공 결과를 인메모리 캐시에서 즉시 재생(서버 호출 0).
                 diagnostics = diagnostics.copy(
@@ -871,19 +875,10 @@ class VideoPlayerActivity : AppCompatActivity() {
         // 직접 호출해 HD 평문 URL 을 즉시 받습니다(서버 oravm1 요청 0회, 예산 4.5초).
         // 실패/암호화/저화질이면 지체 없이 기존 서버 Stage 0 → Stage 1 → Stage 2 → 웹 폴백으로 내려갑니다.
         diagnostics = diagnostics.copy(prefetch = "MISS")
-        if (ServerResolverRules.isActive(serverConfig)) {
-            loadingText.text = "고화질 준비 중…"
-            startStage0(
-                config = serverConfig,
-                videoId = currentVideoId,
-                maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
-                keepPos = pendingStartMs,
-                restorePlay = true,
-                qualitySwitch = false
-            )
-            return
-        }
         loadingText.text = "즉시 재생 준비 중…"
+        if (ServerResolverRules.isActive(serverConfig)) {
+            warmServerForCurrentVideo(serverConfig, currentVideoId)
+        }
         startPhoneInnerTube(
             videoId = currentVideoId,
             serverConfig = serverConfig,
@@ -1072,6 +1067,43 @@ class VideoPlayerActivity : AppCompatActivity() {
      * 성공하면 ExoPlayer 로 즉시 재생, 실패하면 기존 Stage 1 → Stage 2 → 웹 폴백으로 이어갑니다.
      * 서버 주소·토큰·스트림 URL 은 진단/토스트/로그에 절대 남기지 않습니다.
      */
+    private fun warmServerForCurrentVideo(config: ServerResolverConfig, videoId: String) {
+        if (destroyed || !ServerResolverRules.isActive(config)) return
+        if (bgSrvInFlightId == videoId || (bgSrvVideoId == videoId && bgSrvOutcome != null)) return
+        bgSrvVideoId = videoId
+        bgSrvOutcome = null
+        bgSrvWaiting = false
+        bgSrvInFlightId = videoId
+        val maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT
+        val t0 = System.currentTimeMillis()
+        PlaybackDebugLog.add("SRV", "warm_start id=$videoId")
+        Thread({
+            val outcome = try {
+                PrivateResolveClient.resolve(config, videoId, maxHeight)
+            } catch (_: Exception) {
+                ServerResolveOutcome.Failure(PrivateResolveClient.STATUS_ERROR)
+            }
+            val ms = System.currentTimeMillis() - t0
+            PlaybackDebugLog.add("SRV", "warm_done id=$videoId st=${if (outcome is ServerResolveOutcome.Success) "OK" else "FAIL"} ms=$ms")
+            if (bgSrvInFlightId == videoId) bgSrvInFlightId = ""
+            if (outcome is ServerResolveOutcome.Success && bgSrvVideoId == videoId) {
+                bgSrvOutcome = outcome
+                handler.post {
+                    if (destroyed || currentVideoId != videoId || !bgSrvWaiting) return@post
+                    bgSrvWaiting = false
+                    awaitingStage0 = false
+                    onStage0Result(outcome, qualitySwitch = false, keepPos = pendingStartMs, restorePlay = true, requestedMaxHeight = maxHeight, fromCache = true)
+                }
+            } else {
+                handler.post {
+                    if (destroyed || currentVideoId != videoId || !bgSrvWaiting) return@post
+                    bgSrvWaiting = false
+                    startStage0(config, videoId, maxHeight, pendingStartMs, restorePlay = true, qualitySwitch = false)
+                }
+            }
+        }, "srv-warm-one").start()
+    }
+
     private fun startStage0(
         config: ServerResolverConfig,
         videoId: String,
@@ -1081,12 +1113,29 @@ class VideoPlayerActivity : AppCompatActivity() {
         qualitySwitch: Boolean
     ) {
         if (destroyed) return
+        if (!qualitySwitch && bgSrvVideoId == videoId) {
+            bgSrvOutcome?.let { ready ->
+                PlaybackDebugLog.add("SRV", "warm_hit id=$videoId")
+                onStage0Result(ready, qualitySwitch = false, keepPos = keepPos, restorePlay = restorePlay, requestedMaxHeight = maxHeight, fromCache = true)
+                return
+            }
+            if (bgSrvInFlightId == videoId) {
+                PlaybackDebugLog.add("SRV", "warm_wait id=$videoId")
+                pendingStartMs = keepPos
+                bgSrvWaiting = true
+                awaitingStage0 = true
+                return
+            }
+        }
         stage0Token++
         val token = stage0Token
         awaitingStage0 = true
         diagnostics = diagnostics.copy(stage = "0", status = "", error = "")
+        val t0 = System.currentTimeMillis()
+        PlaybackDebugLog.add("SRV", "start id=$videoId")
         Thread({
             val outcome = PrivateResolveClient.resolve(config, videoId, maxHeight)
+            PlaybackDebugLog.add("SRV", "done id=$videoId st=${if (outcome is ServerResolveOutcome.Success) "OK" else "FAIL"} ms=${System.currentTimeMillis() - t0}")
             handler.post {
                 if (destroyed || token != stage0Token || !awaitingStage0) return@post
                 awaitingStage0 = false
