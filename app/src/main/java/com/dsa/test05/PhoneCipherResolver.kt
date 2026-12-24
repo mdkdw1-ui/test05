@@ -151,8 +151,8 @@ object PhoneCipherHelper {
             .thenBy { it.itag }
 
     private val AUDIO_ORDER: Comparator<CipherFormat> =
-        compareByDescending<CipherFormat> { it.bitrate }
-            .thenBy { CapturedStreamRules.audioCodecRank(it.codec) }
+        compareBy<CipherFormat> { CapturedStreamRules.audioCodecRank(it.codec) }
+            .thenByDescending { it.bitrate }
             .thenBy { it.itag }
 
     fun selectAndDecipher(
@@ -205,6 +205,7 @@ object PhoneCipherHelper {
         }.sortedWith(AUDIO_ORDER)
 
         val allVideos = (adaptiveVideos + progressiveVideos).sortedWith(VIDEO_ORDER)
+        PlaybackDebugLog.add("CFMT", "c=${client.clientName} all=${all.size} av=${adaptiveVideos.size} pv=${progressiveVideos.size} aud=${audios.size} maxH=$rawMaxVideoH sabr=$sabrSkipped")
         if (allVideos.isEmpty()) {
             val suf = if (sabrSkipped > 0) "_S$sabrSkipped" else ""
             return fail("NO_HD_${rawMaxVideoH}$suf")

@@ -383,8 +383,8 @@ object PhoneInnerTubeResolver {
                 when (c.second.clientName) {
                     "TVHTML5" -> 0
                     "MWEB" -> 1
-                    "WEB_CREATOR" -> 2
-                    "WEB" -> 3
+                    "WEB" -> 2
+                    "WEB_CREATOR" -> 3
                     else -> 3
                 }
             }
