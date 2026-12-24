@@ -104,6 +104,7 @@ object PhoneInnerTubeResolver {
     const val ORIGIN = "https://www.youtube.com"
     const val REFERER = "https://www.youtube.com/"
     const val PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+    @Volatile var connectionOpener: ((URL) -> HttpURLConnection)? = null
 
     const val WEB_CLIENT_VERSION = "2.20250312.01.00"
     const val TV_CLIENT_VERSION = "7.20250312.16.00"
@@ -667,7 +668,8 @@ object UrlConnectionPhoneInnerTubePoster : PhoneInnerTubeFetcher {
     ): ServerHttpResult {
         var conn: HttpURLConnection? = null
         return try {
-            val c = (URL(url).openConnection() as HttpURLConnection).apply {
+            val pu = URL(url)
+            val c = (PhoneInnerTubeResolver.connectionOpener?.invoke(pu) ?: (pu.openConnection() as HttpURLConnection)).apply {
                 requestMethod = "POST"
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs

@@ -168,6 +168,14 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         EjsWebViewCipherDecipher.init(applicationContext)
+        TvHotspotProxyServer.init(applicationContext)
+        TvHotspotProxyServer.setCookieProvider {
+            val cm = try { CookieManager.getInstance() } catch (_: Exception) { null }
+            val raw = linkedMapOf<String, String?>()
+            if (cm != null) for (u in listOf("https://www.youtube.com", "https://m.youtube.com", "https://youtube.com")) raw[u] = try { cm.getCookie(u) } catch (_: Exception) { null }
+            NetscapeCookieFormatter.merge(raw).filter { it.domain == NetscapeCookieFormatter.DOMAIN_YOUTUBE && it.value.isNotEmpty() }.joinToString("; ") { "${it.name}=${it.value}" }
+        }
+        if (TvHotspotStore(this).load().enabled) TvHotspotProxyService.startService(this)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
@@ -255,6 +263,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnCheckUpdate).setOnClickListener {
             UpdateChecker.check(this, manual = true)
         }
+        val btnTv = findViewById<MaterialButton>(R.id.btnTvHotspot)
+        fun syncTv() { btnTv.text = if (TvHotspotProxyServer.isRunning()) (if (PhoneNetworkProvider.currentConfig().shareMyInternetHotspot) "TV ON(공유)" else "TV ON") else "TV 연결" }
+        syncTv(); btnTv.setOnClickListener { TvHotspotDialog.show(this) { syncTv() } }
         findViewById<MaterialButton>(R.id.btnServerSettings).setOnClickListener {
             showServerSettingsDialog()
         }
@@ -440,6 +451,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshAll() {
+        TvHotspotProxyServer.setCatalog(videos)
         ensureSelectionValid()
         refreshChips()
         refreshVideos()

@@ -180,6 +180,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         EjsWebViewCipherDecipher.init(applicationContext)
+        TvHotspotProxyServer.init(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.TRANSPARENT
@@ -1660,6 +1661,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         val exo = player ?: return
         if (destroyed) return
         currentSelection = selection
+        if (selection.source == StreamSource.PHONE || selection.source == StreamSource.SERVER) TvHotspotProxyServer.setCurrentStream(currentVideoId, currentTitle, selection)
         if (showLoading) {
             loadingText.text = "고화질 재생 준비 중…"
             loadingOverlay.visibility = View.VISIBLE

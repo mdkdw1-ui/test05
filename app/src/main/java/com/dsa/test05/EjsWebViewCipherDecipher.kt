@@ -568,7 +568,8 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         ctx.assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
 
     private fun fetchText(urlString: String): String {
-        val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+        val pu = URL(urlString)
+        val conn = (PhoneInnerTubeResolver.connectionOpener?.invoke(pu) ?: (pu.openConnection() as HttpURLConnection)).apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS

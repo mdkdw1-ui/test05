@@ -169,7 +169,8 @@ class PhoneRangeDataSource(
         var targetUrl = spec.uri.toString()
         var redirects = 0
         while (redirects <= MAX_REDIRECTS) {
-            val c = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+            val pu = URL(targetUrl)
+            val c = (PhoneInnerTubeResolver.connectionOpener?.invoke(pu) ?: (pu.openConnection() as HttpURLConnection)).apply {
                 requestMethod = "GET"
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
