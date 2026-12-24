@@ -47,6 +47,10 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import java.net.URL
+import java.net.HttpURLConnection
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -437,11 +441,23 @@ class VideoPlayerActivity : AppCompatActivity() {
                 }
                 val errTag = if (httpCode > 0) "${code}_$httpCode" else code
                 diagnostics = diagnostics.copy(status = "PLAYER_ERROR", error = errTag)
+                val metaPart = if (sel?.source == StreamSource.PHONE) EjsWebViewCipherDecipher.lastMetaSummary() else ""
                 PlaybackDebugLog.add(
                     "EXO_ERR",
                     "src=${sel?.source} code=$code http=$httpCode track=$failTrack noCookie=$phoneForceNoCookie " +
-                        "ct=$respCT ${EjsWebViewCipherDecipher.lastMetaSummary()} $failUrlSummary"
+                        "ct=$respCT $metaPart $failUrlSummary"
                 )
+                if (httpCode == 403 && sel?.source == StreamSource.PHONE && !phoneTriedCookieToggle) {
+                    val probeUri = when (failTrack) {
+                        "video" -> (sel as? StreamSelection.Merged)?.videoUrl
+                        "audio" -> (sel as? StreamSelection.Merged)?.audioUrl
+                        "progressive" -> (sel as? StreamSelection.Progressive)?.url
+                        else -> (sel as? StreamSelection.Merged)?.videoUrl ?: (sel as? StreamSelection.Progressive)?.url
+                    }
+                    if (!probeUri.isNullOrBlank()) {
+                        run403ProbeAsync(probeUri, failTrack, readYouTubeCookieHeader(), sel.httpHeaders)
+                    }
+                }
                 if (sel != null && sel.source == StreamSource.PHONE && !phonePlaybackFailed) {
                     if (httpCode == 403 && !phoneTriedCookieToggle) {
                         phoneTriedCookieToggle = true
@@ -1554,6 +1570,56 @@ class VideoPlayerActivity : AppCompatActivity() {
         applySelection(chosen, pendingStartMs, announceResume = true)
     }
 
+    private fun run403ProbeAsync(
+        url: String,
+        track: String,
+        cookie: String,
+        baseHeaders: Map<String, String>
+    ) {
+        val ua = baseHeaders["User-Agent"].orEmpty().ifBlank { PLAYER_UA }
+        val origin = baseHeaders["Origin"].orEmpty().ifBlank { "https://www.youtube.com" }
+        val referer = baseHeaders["Referer"].orEmpty().ifBlank { "https://www.youtube.com/" }
+        Thread({
+            fun probe(mode: String, useHdr: Boolean, useCookie: Boolean): String {
+                var conn: HttpURLConnection? = null
+                return try {
+                    conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        instanceFollowRedirects = false
+                        connectTimeout = 2_500
+                        readTimeout = 2_500
+                        setRequestProperty("Range", "bytes=0-1")
+                        if (useHdr) {
+                            setRequestProperty("User-Agent", ua)
+                            setRequestProperty("Origin", origin)
+                            setRequestProperty("Referer", referer)
+                        }
+                        if (useCookie && cookie.isNotBlank()) {
+                            setRequestProperty("Cookie", cookie)
+                        }
+                    }
+                    val code = conn.responseCode
+                    val redir = conn.getHeaderField("Location")
+                    val redirTag = if (!redir.isNullOrBlank()) " redir=${PlaybackDebugLog.hostTagOf(redir)}" else ""
+                    val ct = conn.getHeaderField("Content-Type").orEmpty().take(16)
+                    val len = try {
+                        val s = if (code in 200..299) conn.inputStream else conn.errorStream
+                        s?.use { it.readBytes().size } ?: -1
+                    } catch (_: Exception) { -1 }
+                    "$mode=$code($ct,b=$len$redirTag)"
+                } catch (e: Exception) {
+                    "$mode=ERR_${e.javaClass.simpleName.take(10)}"
+                } finally {
+                    try { conn?.disconnect() } catch (_: Exception) {}
+                }
+            }
+            val r1 = probe("plain", useHdr = false, useCookie = false)
+            val r2 = probe("hdr", useHdr = true, useCookie = false)
+            val r3 = probe("ck", useHdr = true, useCookie = true)
+            PlaybackDebugLog.add("PROBE", "track=$track $r1 $r2 $r3")
+        }, "probe-403").start()
+    }
+
     private fun showDiagnosticsDialog() {
         syncCaptureDiagnostics()
         val log = diagnostics.toShortLog().ifBlank { "진단 정보가 없습니다" }
@@ -1595,7 +1661,24 @@ class VideoPlayerActivity : AppCompatActivity() {
             .setConnectTimeoutMs(5_000)
             .setReadTimeoutMs(12_000)
             .setDefaultRequestProperties(headers)
+        val fastErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                var err: Throwable? = loadErrorInfo.exception
+                var depth = 0
+                while (err != null && depth < 6) {
+                    if (err is HttpDataSource.InvalidResponseCodeException &&
+                        err.responseCode in setOf(400, 401, 403, 404, 410)
+                    ) {
+                        return C.TIME_UNSET
+                    }
+                    err = err.cause
+                    depth++
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
         val sourceFactory = DefaultMediaSourceFactory(httpFactory)
+            .setLoadErrorHandlingPolicy(fastErrorPolicy)
 
         try {
             val source = when (selection) {

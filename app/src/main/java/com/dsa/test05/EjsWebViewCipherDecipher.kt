@@ -423,7 +423,8 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         sigs: List<String>,
         ns: List<String>
     ): BatchResult? {
-        val responses = out.optJSONArray("responses") ?: return null
+        val responses = out.optJSONArray("responses")
+            PlaybackDebugLog.add("EJS_S", "respLen=${responses?.length() ?: -1} hash=${cachedPlayerHash} sts=$cachedSignatureTimestamp") ?: return null
         val wantTypes = ArrayList<String>()
         if (sigs.isNotEmpty()) wantTypes.add("sig")
         if (ns.isNotEmpty()) wantTypes.add("n")
