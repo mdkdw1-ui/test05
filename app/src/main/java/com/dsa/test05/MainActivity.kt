@@ -555,7 +555,7 @@ class MainActivity : AppCompatActivity() {
                 displayedVideos.map { it.videoId },
                 1
             )
-            if (topIds.isNotEmpty() && YouTubeUtils.isLoggedIn()) {
+            if (topIds.isNotEmpty() && YouTubeUtils.isLoggedIn() && !ServerResolverRules.isActive(ServerResolverStore(this).load())) {
                 val cm = try { CookieManager.getInstance() } catch (_: Exception) { null }
                 val raw = linkedMapOf<String, String?>()
                 if (cm != null) {
@@ -585,7 +585,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (!FastStartupRules.isBackgroundPrefetchAllowed()) return
+        return // AMD Micro 서버 과부하 방지: 백그라운드 서버 프리페치 비활성화
         if (listServerPrefetchDone) return
         val cfg = ServerResolverStore(this).load()
         if (!ServerResolverRules.isActive(cfg)) return

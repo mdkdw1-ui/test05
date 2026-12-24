@@ -830,7 +830,7 @@ class VideoPlayerActivity : AppCompatActivity() {
             ServerResolverRules.DEFAULT_MAX_HEIGHT,
             nowMs
         )
-        if (cached != null) {
+        if (cached != null && !(cached.selection.source == StreamSource.PHONE && ServerResolverRules.isActive(serverConfig))) {
             if (cached.selection.source == StreamSource.PHONE) {
                 // v1.22: 폰 직접 인증 InnerTube 성공 결과를 인메모리 캐시에서 즉시 재생(서버 호출 0).
                 diagnostics = diagnostics.copy(
@@ -871,6 +871,18 @@ class VideoPlayerActivity : AppCompatActivity() {
         // 직접 호출해 HD 평문 URL 을 즉시 받습니다(서버 oravm1 요청 0회, 예산 4.5초).
         // 실패/암호화/저화질이면 지체 없이 기존 서버 Stage 0 → Stage 1 → Stage 2 → 웹 폴백으로 내려갑니다.
         diagnostics = diagnostics.copy(prefetch = "MISS")
+        if (ServerResolverRules.isActive(serverConfig)) {
+            loadingText.text = "고화질 준비 중…"
+            startStage0(
+                config = serverConfig,
+                videoId = currentVideoId,
+                maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT,
+                keepPos = pendingStartMs,
+                restorePlay = true,
+                qualitySwitch = false
+            )
+            return
+        }
         loadingText.text = "즉시 재생 준비 중…"
         startPhoneInnerTube(
             videoId = currentVideoId,
@@ -1768,6 +1780,7 @@ class VideoPlayerActivity : AppCompatActivity() {
      */
     private fun maybePrefetchNextVideo() {
         if (destroyed) return
+        if (ServerResolverRules.isActive(ServerResolverStore(this).load())) return
         val nextId = FastStartupRules.nextVideoId(playlistIds, playlistIndex)
         if (nextId.isEmpty()) return
         val maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT

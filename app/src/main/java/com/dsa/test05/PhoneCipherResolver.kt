@@ -187,10 +187,6 @@ object PhoneCipherHelper {
         sabrSkipped += parseArray(aArr, all, muxedHint = false)
         val rf = fArr?.length() ?: 0
         val ra = aArr?.length() ?: 0
-        if (rf > 0 || ra > 0 || all.isEmpty()) {
-            PlaybackDebugLog.add("CRW", "c=${client.clientName} rf=$rf ra=$ra parsed=${all.size} sabr=$sabrSkipped")
-            if (ra > 0 && all.size <= 1) { val k0 = aArr?.optJSONObject(0)?.keys()?.asSequence()?.toList()?.sorted()?.joinToString(",") ?: ""; PlaybackDebugLog.add("CRWK", "c=${client.clientName} k=$k0") }
-        }
         if (all.isEmpty()) return fail(if (sabrSkipped > 0) "SABR_ALL_$sabrSkipped" else "NO_FMT")
 
         val rawMaxVideoH = all.filter { it.isVideo }.maxOfOrNull { it.height } ?: 0
@@ -213,7 +209,6 @@ object PhoneCipherHelper {
         }.sortedWith(AUDIO_ORDER)
 
         val allVideos = (adaptiveVideos + progressiveVideos).sortedWith(VIDEO_ORDER)
-        PlaybackDebugLog.add("CFMT", "c=${client.clientName} all=${all.size} av=${adaptiveVideos.size} pv=${progressiveVideos.size} aud=${audios.size} maxH=$rawMaxVideoH sabr=$sabrSkipped")
         if (allVideos.isEmpty()) {
             val suf = if (sabrSkipped > 0) "_S$sabrSkipped" else ""
             return fail("NO_HD_${rawMaxVideoH}$suf")
