@@ -381,10 +381,10 @@ object PhoneInnerTubeResolver {
         if (decipher != null && cipherCandidates.isNotEmpty()) {
             val ordered = cipherCandidates.sortedBy { c ->
                 when (c.second.clientName) {
-                    "TVHTML5" -> 0
-                    "MWEB" -> 1
-                    "WEB" -> 2
-                    "WEB_CREATOR" -> 3
+                    "WEB_CREATOR" -> 0
+                    "TVHTML5" -> 1
+                    "MWEB" -> 2
+                    "WEB" -> 3
                     else -> 3
                 }
             }

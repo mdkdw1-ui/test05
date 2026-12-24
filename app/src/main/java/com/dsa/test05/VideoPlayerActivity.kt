@@ -1089,10 +1089,14 @@ class VideoPlayerActivity : AppCompatActivity() {
             if (outcome is ServerResolveOutcome.Success && bgSrvVideoId == videoId) {
                 bgSrvOutcome = outcome
                 handler.post {
-                    if (destroyed || currentVideoId != videoId || !bgSrvWaiting) return@post
-                    bgSrvWaiting = false
-                    awaitingStage0 = false
-                    onStage0Result(outcome, qualitySwitch = false, keepPos = pendingStartMs, restorePlay = true, requestedMaxHeight = maxHeight, fromCache = true)
+                    if (destroyed || currentVideoId != videoId) return@post
+                    if (bgSrvWaiting || awaitingPhoneIt) {
+                        PlaybackDebugLog.add("SRV", "warm_beat_phone id=$videoId")
+                        if (awaitingPhoneIt) cancelPhoneInnerTube()
+                        bgSrvWaiting = false
+                        awaitingStage0 = false
+                        onStage0Result(outcome, qualitySwitch = false, keepPos = pendingStartMs, restorePlay = true, requestedMaxHeight = maxHeight, fromCache = true)
+                    }
                 }
             } else {
                 handler.post {
