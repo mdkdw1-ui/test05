@@ -189,6 +189,7 @@ object PhoneCipherHelper {
         val ra = aArr?.length() ?: 0
         if (rf > 0 || ra > 0 || all.isEmpty()) {
             PlaybackDebugLog.add("CRW", "c=${client.clientName} rf=$rf ra=$ra parsed=${all.size} sabr=$sabrSkipped")
+            if (ra > 0 && all.size <= 1) { val k0 = aArr?.optJSONObject(0)?.keys()?.asSequence()?.toList()?.sorted()?.joinToString(",") ?: ""; PlaybackDebugLog.add("CRWK", "c=${client.clientName} k=$k0") }
         }
         if (all.isEmpty()) return fail(if (sabrSkipped > 0) "SABR_ALL_$sabrSkipped" else "NO_FMT")
 

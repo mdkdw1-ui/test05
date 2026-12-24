@@ -461,7 +461,8 @@ class VideoPlayerActivity : AppCompatActivity() {
                     }
                 }
                 if (sel != null && sel.source == StreamSource.PHONE && !phonePlaybackFailed) {
-                    if (httpCode == 403 && !phoneTriedCookieToggle) {
+                    val hasServerFb = ServerResolverRules.isActive(ServerResolverStore(this@VideoPlayerActivity).load())
+                    if (httpCode == 403 && !phoneTriedCookieToggle && !hasServerFb) {
                         phoneTriedCookieToggle = true
                         phoneForceNoCookie = !phoneForceNoCookie
                         val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
@@ -469,7 +470,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                         applySelection(sel, pos.coerceAtLeast(0L), announceResume = false, showLoading = true)
                         return
                     }
-                    if (httpCode == 403 && !phoneTriedFreshSts) {
+                    if (httpCode == 403 && !phoneTriedFreshSts && !hasServerFb) {
                         phoneTriedFreshSts = true
                         StreamPrefetchCache.invalidate(currentVideoId)
                         EjsWebViewCipherDecipher.forceRefreshMeta()
