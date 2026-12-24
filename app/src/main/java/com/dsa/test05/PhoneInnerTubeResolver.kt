@@ -381,10 +381,10 @@ object PhoneInnerTubeResolver {
         if (decipher != null && cipherCandidates.isNotEmpty()) {
             val ordered = cipherCandidates.sortedBy { c ->
                 when (c.second.clientName) {
-                    "WEB_CREATOR" -> 0
-                    "TVHTML5" -> 1
-                    "WEB" -> 2
-                    "MWEB" -> 3
+                    "TVHTML5" -> 0
+                    "MWEB" -> 1
+                    "WEB_CREATOR" -> 2
+                    "WEB" -> 3
                     else -> 3
                 }
             }
@@ -458,7 +458,7 @@ object PhoneInnerTubeResolver {
         val connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val headers = buildClientHeaders(client, cookie, sapisid, nowSec)
-        val body = buildRequestBody(client, videoId, signatureTimestamp = if (client.clientName == "WEB_CREATOR") signatureTimestamp else null)
+        val body = buildRequestBody(client, videoId, signatureTimestamp = if (client.clientName in setOf("TVHTML5", "MWEB", "WEB", "WEB_CREATOR")) signatureTimestamp else null)
         val result = try {
             fetcher.post(PLAYER_URL, headers, body, connectTimeout, readTimeout)
         } catch (_: SocketTimeoutException) {
@@ -485,8 +485,8 @@ object PhoneInnerTubeResolver {
             ) to null
         }
         val outcome = evaluateResponse(result.body, preferHeight, elapsedNow, client)
-        val stsTag = if (client.clientName == "WEB_CREATOR") (signatureTimestamp ?: 0).toString() else "na"
-        PlaybackDebugLog.add("ITUBE", "c=${client.clientName} http=${result.statusCode} sts=$stsTag st=${outcome.status} ms=$elapsedNow")
+        val stsTag = if (client.clientName in setOf("TVHTML5", "MWEB", "WEB", "WEB_CREATOR")) (signatureTimestamp ?: 0).toString() else "na"
+        PlaybackDebugLog.add("ITUBE", "c=${client.clientName} http=${result.statusCode} sts=$stsTag st=${outcome.status} ms=$elapsedNow d=${(outcome as? PhoneInnerTubeOutcome.Failure)?.detail.orEmpty().ifBlank { "na" }}")
         if (outcome is PhoneInnerTubeOutcome.Failure &&
             (outcome.status == STATUS_CIPHER_ONLY || outcome.status == STATUS_LOW_RES_ONLY) &&
             result.body.isNotBlank()
