@@ -180,9 +180,16 @@ object PhoneCipherHelper {
         }
 
         val all = ArrayList<CipherFormat>()
+        val fArr = sd.optJSONArray("formats")
+        val aArr = sd.optJSONArray("adaptiveFormats")
         var sabrSkipped = 0
-        sabrSkipped += parseArray(sd.optJSONArray("formats"), all, muxedHint = true)
-        sabrSkipped += parseArray(sd.optJSONArray("adaptiveFormats"), all, muxedHint = false)
+        sabrSkipped += parseArray(fArr, all, muxedHint = true)
+        sabrSkipped += parseArray(aArr, all, muxedHint = false)
+        val rf = fArr?.length() ?: 0
+        val ra = aArr?.length() ?: 0
+        if (rf > 0 || ra > 0 || all.isEmpty()) {
+            PlaybackDebugLog.add("CRW", "c=${client.clientName} rf=$rf ra=$ra parsed=${all.size} sabr=$sabrSkipped")
+        }
         if (all.isEmpty()) return fail(if (sabrSkipped > 0) "SABR_ALL_$sabrSkipped" else "NO_FMT")
 
         val rawMaxVideoH = all.filter { it.isVideo }.maxOfOrNull { it.height } ?: 0
