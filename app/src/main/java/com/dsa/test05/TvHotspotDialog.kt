@@ -13,6 +13,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.TypedValue
@@ -40,6 +42,7 @@ object TvHotspotDialog {
             setTextColor(Color.parseColor("#E5E7EB")); setBackgroundColor(Color.parseColor("#111827"))
             val bp = dp(activity, 12); setPadding(bp, bp, bp, bp); setTextIsSelectable(true)
         }
+        val guide = TextView(activity).apply { textSize = 13f; setPadding(0, dp(activity, 10), 0, 0); setLineSpacing(0f, 1.25f) }
         val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(activity, 8), 0, 0) }
         val btnCopy = Button(activity).apply { text = "TV 주소 복사" }
         val btnBat = Button(activity).apply { text = "배터리 제외" }
@@ -68,6 +71,14 @@ object TvHotspotDialog {
                 if (!mi && LocalHotspotController.lastError.isNotBlank()) append("\n안내: ${LocalHotspotController.lastError}")
                 if (TvHotspotProxyServer.lastErrorMessage().isNotBlank()) append("\n오류: ${TvHotspotProxyServer.lastErrorMessage()}")
             }
+            val ssid = if (mi) "MyInternet 핫스팟 이름" else LocalHotspotController.ssid.ifBlank { "위 Wi-Fi 이름(핫스팟 켜진 뒤 표시)" }
+            guide.text = buildString {
+                appendLine("TV에서 할 일 (순서대로)")
+                appendLine("1. TV 설정 > 네트워크 및 인터넷 맨 위 Wi-Fi 목록에서 [$ssid] 선택")
+                appendLine("2. 비밀번호 입력 (위 비밀번호 그대로). IP 설정은 DHCP(자동), 프록시는 없음 그대로 두세요.")
+                appendLine("3. IP 설정·프록시 설정·WoW·WoL은 건드리지 마세요. '이더넷 연결되지 않음'은 Wi-Fi 사용 시 정상입니다.")
+                append("4. 연결되면 TV 브라우저 주소창에 $url 입력")
+            }
             btnBat.text = if (isBatOff()) "배터리 제외됨" else "배터리 제외"
         }
 
@@ -91,10 +102,13 @@ object TvHotspotDialog {
             }
         }
 
-        root.addView(swOn); root.addView(swMi); root.addView(hint); root.addView(box); root.addView(row); root.addView(btnSys)
+        root.addView(swOn); root.addView(swMi); root.addView(hint); root.addView(box); root.addView(guide); root.addView(row); root.addView(btnSys)
         refresh()
+        val handler = Handler(Looper.getMainLooper())
+        lateinit var ticker: Runnable
+        ticker = Runnable { refresh(); handler.postDelayed(ticker, 2000) }
         val d = AlertDialog.Builder(activity).setTitle("TV 연결 서버").setView(ScrollView(activity).apply { addView(root) }).setPositiveButton("적용", null).setNegativeButton("닫기", null).create()
-        d.setOnDismissListener { LocalHotspotController.removeListener(l) }
+        d.setOnDismissListener { LocalHotspotController.removeListener(l); handler.removeCallbacks(ticker) }
         d.setOnShowListener {
             d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val cfg = TvHotspotConfig(swOn.isChecked, swMi.isChecked, init.port)
@@ -114,7 +128,7 @@ object TvHotspotDialog {
                 refresh(); onChanged?.invoke()
             }
         }
-        d.show()
+        d.show(); handler.postDelayed(ticker, 2000)
     }
     private fun dp(c: Context, v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), c.resources.displayMetrics).toInt()
 }
