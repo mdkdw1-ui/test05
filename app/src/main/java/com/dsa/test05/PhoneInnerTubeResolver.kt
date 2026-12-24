@@ -343,6 +343,7 @@ object PhoneInnerTubeResolver {
         val executor = Executors.newFixedThreadPool(RESOLVE_CLIENTS.size) { r ->
             Thread(r, "phone-it-${seq.incrementAndGet()}").apply { isDaemon = true }
         }
+        val webCreatorSts = if (decipher === EjsWebViewCipherDecipher) EjsWebViewCipherDecipher.currentSignatureTimestamp() else null
         try {
             for (client in RESOLVE_CLIENTS) {
                 executor.execute {
@@ -352,7 +353,7 @@ object PhoneInnerTubeResolver {
                             failures.add(PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()), client = client.clientName))
                             return@execute
                         }
-                        val fetched = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, cipherCandidates)
+                        val fetched = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, cipherCandidates, webCreatorSts)
                         val outcome = fetched.first
                         if (outcome is PhoneInnerTubeOutcome.Success) {
                             if (winner.compareAndSet(null, outcome)) done.countDown()
@@ -395,7 +396,7 @@ object PhoneInnerTubeResolver {
                     body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher
                 )
                 if (solved is PhoneInnerTubeOutcome.Success) {
-                    if (solved.height >= MIN_HD_HEIGHT) return solved
+                    if (solved.height >= MIN_HD_HEIGHT) return solved.copy(elapsedMs = elapsed(startMs, clock()))
                     if (fallbackSuccess == null || solved.height > fallbackSuccess.height) {
                         fallbackSuccess = solved
                     }
@@ -450,13 +451,13 @@ object PhoneInnerTubeResolver {
         clock: () -> Long,
         startMs: Long,
         remainingMs: Long,
-        cipherCandidates: ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>?
+        cipherCandidates: ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>?,
+        signatureTimestamp: Int? = null
     ): Pair<PhoneInnerTubeOutcome, String?> {
         val connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val headers = buildClientHeaders(client, cookie, sapisid, nowSec)
-        val sts = if (client.clientName == "WEB_CREATOR" && decipher === EjsWebViewCipherDecipher) EjsWebViewCipherDecipher.currentSignatureTimestamp() else null
-        val body = buildRequestBody(client, videoId, signatureTimestamp = sts)
+        val body = buildRequestBody(client, videoId, signatureTimestamp = if (client.clientName == "WEB_CREATOR") signatureTimestamp else null)
         val result = try {
             fetcher.post(PLAYER_URL, headers, body, connectTimeout, readTimeout)
         } catch (_: SocketTimeoutException) {

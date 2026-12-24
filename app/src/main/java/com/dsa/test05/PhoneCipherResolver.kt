@@ -235,9 +235,17 @@ object PhoneCipherHelper {
         val kind: String
         if (!chosenVideo.isMuxed && audios.isNotEmpty()) {
             val chosenAudio = audios.first()
-            val vRes = resolveFormatUrl(chosenVideo, videoId, decipher)
+            val vRes: Pair<String?, String?>
+            val aRes: Pair<String?, String?>
+            if (decipher is EjsWebViewCipherDecipher) {
+                val batchRes = resolvePairWithEjsBatch(chosenVideo, chosenAudio, decipher)
+                vRes = batchRes.first
+                aRes = batchRes.second
+            } else {
+                vRes = resolveFormatUrl(chosenVideo, videoId, decipher)
+                aRes = resolveFormatUrl(chosenAudio, videoId, decipher)
+            }
             if (vRes.second != null) return fail("V_${vRes.second}")
-            val aRes = resolveFormatUrl(chosenAudio, videoId, decipher)
             if (aRes.second != null) return fail("A_${aRes.second}")
             selection = StreamSelection.Merged(
                 videoUrl = vRes.first!!,
@@ -281,6 +289,49 @@ object PhoneCipherHelper {
             client = client.clientName,
             elapsedMs = elapsedMs
         )
+    }
+
+    private val N_KV_REGEX = Regex("([?&])n=([^&#]+)")
+
+    private fun resolvePairWithEjsBatch(
+        video: CipherFormat,
+        audio: CipherFormat,
+        ejs: EjsWebViewCipherDecipher
+    ): Pair<Pair<String?, String?>, Pair<String?, String?>> {
+        val rawSigs = listOfNotNull(
+            video.cipherS.takeIf { it.isNotEmpty() },
+            audio.cipherS.takeIf { it.isNotEmpty() }
+        )
+        val vNMatch = N_KV_REGEX.find(video.rawUrl)
+        val aNMatch = N_KV_REGEX.find(audio.rawUrl)
+        val vRawN = vNMatch?.groupValues?.get(2)?.let { try { URLDecoder.decode(it, "UTF-8") } catch (_: Exception) { it } }.orEmpty()
+        val aRawN = aNMatch?.groupValues?.get(2)?.let { try { URLDecoder.decode(it, "UTF-8") } catch (_: Exception) { it } }.orEmpty()
+        val rawNs = listOfNotNull(vRawN.takeIf { it.isNotEmpty() }, aRawN.takeIf { it.isNotEmpty() })
+
+        val batch = try {
+            ejs.solveBatch(rawSigs, rawNs)
+        } catch (t: Throwable) {
+            return (null to shortErr("B", t)) to (null to null)
+        }
+
+        fun assemble(fmt: CipherFormat, nMatch: MatchResult?, rawN: String): Pair<String?, String?> {
+            var url = fmt.rawUrl
+            if (fmt.cipherS.isNotEmpty()) {
+                val sig = batch.sigs[fmt.cipherS] ?: return null to "S_EMPTY"
+                val sep = if (url.contains('?')) '&' else '?'
+                val sp = URLEncoder.encode(fmt.cipherSp.ifBlank { "signature" }, "UTF-8")
+                val encSig = URLEncoder.encode(sig, "UTF-8")
+                url = "$url$sep$sp=$encSig"
+            }
+            if (nMatch != null && rawN.isNotEmpty()) {
+                val solvedN = batch.ns[rawN] ?: return null to "N_EMPTY"
+                val encN = URLEncoder.encode(solvedN, "UTF-8").replace("+", "%20")
+                url = url.replaceRange(nMatch.range, "${nMatch.groupValues[1]}n=$encN")
+            }
+            return if (url.startsWith("https://", true) || url.startsWith("http://", true)) url to null else null to "BAD_URL"
+        }
+
+        return assemble(video, vNMatch, vRawN) to assemble(audio, aNMatch, aRawN)
     }
 
     private fun resolveFormatUrl(

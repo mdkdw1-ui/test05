@@ -541,7 +541,7 @@ class MainActivity : AppCompatActivity() {
         if (FastStartupRules.isPhonePrefetchAllowed() && !listPhonePrefetchDone) {
             val topIds = FastStartupRules.topVideoIds(
                 displayedVideos.map { it.videoId },
-                FastStartupRules.PHONE_PREFETCH_MAX_VIDEOS
+                1
             )
             if (topIds.isNotEmpty() && YouTubeUtils.isLoggedIn()) {
                 val cm = try { CookieManager.getInstance() } catch (_: Exception) { null }

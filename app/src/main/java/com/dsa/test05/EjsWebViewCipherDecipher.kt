@@ -26,11 +26,11 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * yt-dlp-ejs (0.9.0) 를 숨김 Android WebView(Chrome V8)에서 실행해
- * signatureCipher(`s`) 및 스로틀링 파라미터(`n`)를 폰 안에서 직접 해석합니다.
+ * signatureCipher(`s`) 및 스로틀링 파라미터(`n`)를 폰 안에서 고속으로 해석합니다.
  *
- * - 외부 네트워크 호출은 공개 시드(jNQXAC9IVRw)의 watch 페이지 및 base.js 조회만 수행합니다.
- * - 헬퍼 WebView 자체는 blockNetworkLoads=true 로 오프라인 로컬 실행만 허용합니다.
- * - preprocessed_player 를 메모리 + cacheDir 에 캐시해 두 번째 영상부터 빠르게 해석합니다.
+ * - preprocessed_player 는 V8 메모리(window.__ejsPre)에 상주시켜 반복 호출 시 ~200B 만 주고받습니다.
+ * - solveBatch(sigs, ns) 로 비디오/오디오 sig·n 을 단 1회 호출로 일괄 해석합니다.
+ * - 디스크 캐시 저장은 백그라운드 스레드에서 비동기로 수행해 재생 시작을 막지 않습니다.
  * - 쿠키·토큰·스트림 URL 은 로그·예외 메시지에 절대 남기지 않습니다.
  */
 object EjsWebViewCipherDecipher : PhoneCipherDecipher {
@@ -62,12 +62,14 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val initStarted = AtomicBoolean(false)
-    private val readyLatch = AtomicReferenceLatch()
+    private val readyLatch = CountDownLatch(1)
     private val solveLock = Any()
     private val reqSeq = AtomicInteger(0)
 
     private val pendingRequests = ConcurrentHashMap<Int, String>()
     private val pendingResults = ConcurrentHashMap<Int, PendingResult>()
+    private val sigCache = ConcurrentHashMap<String, String>()
+    private val nCache = ConcurrentHashMap<String, String>()
 
     @Volatile private var appContext: Context? = null
     @Volatile private var webView: WebView? = null
@@ -77,19 +79,19 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
     @Volatile private var cachedPlayerUrl: String = ""
     @Volatile private var cachedPlayerHash: String = ""
     @Volatile private var cachedPlayerAtMs: Long = 0L
-    @Volatile private var cachedPreprocessed: String = ""
     @Volatile private var cachedSignatureTimestamp: Int = 0
+    @Volatile private var residentHash: String = ""
+
+    data class BatchResult(
+        val sigs: Map<String, String>,
+        val ns: Map<String, String>
+    )
 
     private data class PendingResult(
         val latch: CountDownLatch = CountDownLatch(1),
         @Volatile var ok: Boolean = false,
         @Volatile var payload: String = ""
     )
-
-    private class AtomicReferenceLatch {
-        @Volatile var latch: CountDownLatch = CountDownLatch(1)
-        fun reset() { latch = CountDownLatch(1) }
-    }
 
     /** 앱 Activity onCreate() 에서 호출해 숨김 WebView 를 미리 데워둡니다. */
     fun init(context: Context) {
@@ -122,11 +124,40 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
                   function structuredClone(x) { return JSON.parse(JSON.stringify(x)); }
                 }
                 $safeCore
+                window.__ejsPre = "";
+                window.__ejsPreHash = "";
                 window.__ejsRun = function(reqId) {
                   try {
                     var raw = EjsBridge.getRequestJson(reqId);
                     var payload = JSON.parse(raw);
+                    var reqHash = payload._hash || "";
+                    delete payload._hash;
+                    if (payload.type === "use_cached") {
+                      if (!window.__ejsPre || (reqHash && window.__ejsPreHash !== reqHash)) {
+                        EjsBridge.postError(reqId, "PRE_MISSING");
+                        return;
+                      }
+                      payload = {
+                        type: "preprocessed",
+                        preprocessed_player: window.__ejsPre,
+                        requests: payload.requests
+                      };
+                    } else if (payload.type === "seed_pre") {
+                      window.__ejsPre = payload.preprocessed_player || "";
+                      window.__ejsPreHash = reqHash;
+                      payload = {
+                        type: "preprocessed",
+                        preprocessed_player: window.__ejsPre,
+                        requests: payload.requests
+                      };
+                    }
                     var out = jsc.default(payload);
+                    if (out && out.preprocessed_player) {
+                      window.__ejsPre = out.preprocessed_player;
+                      window.__ejsPreHash = reqHash;
+                      EjsBridge.savePreprocessedAsync(reqHash, out.preprocessed_player);
+                      delete out.preprocessed_player;
+                    }
                     EjsBridge.postResult(reqId, JSON.stringify(out));
                   } catch (e) {
                     var msg = (e && e.message) ? String(e.message) : String(e);
@@ -160,7 +191,7 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         } catch (e: Throwable) {
             webViewInitError = e.javaClass.simpleName
             webViewReady = false
-            readyLatch.latch.countDown()
+            readyLatch.countDown()
         }
     }
 
@@ -169,12 +200,19 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         fun onReady(ok: Boolean, err: String?) {
             webViewReady = ok
             if (!ok) webViewInitError = (err ?: "READY_FALSE").take(40)
-            readyLatch.latch.countDown()
+            readyLatch.countDown()
         }
 
         @JavascriptInterface
-        fun getRequestJson(reqId: Int): String {
-            return pendingRequests.remove(reqId) ?: "{}"
+        fun getRequestJson(reqId: Int): String = pendingRequests.remove(reqId) ?: "{}"
+
+        @JavascriptInterface
+        fun savePreprocessedAsync(hash: String?, content: String?) {
+            val h = hash?.trim().orEmpty()
+            val c = content.orEmpty()
+            if (h.isEmpty() || c.isEmpty()) return
+            residentHash = h
+            Thread({ savePreprocessedToDisk(h, c) }, "ejs-cache-save").start()
         }
 
         @JavascriptInterface
@@ -193,7 +231,6 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
             slot.latch.countDown()
         }
     }
-
 
     /** WEB_CREATOR InnerTube 요청에 넣을 signatureTimestamp(STS) 를 반환합니다(백그라운드 전용). */
     fun currentSignatureTimestamp(): Int? {
@@ -224,82 +261,198 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
     override fun deobfuscateSignature(videoId: String, obfuscatedSig: String): String {
         val sig = obfuscatedSig.trim()
         if (sig.isEmpty()) throw IllegalStateException("EJS_EMPTY_SIG")
-        return solveOne("sig", sig)
+        return solveBatch(listOf(sig), emptyList()).sigs[sig]
+            ?: throw IllegalStateException("EJS_SOLVE_SIG")
     }
 
     override fun deobfuscateThrottling(videoId: String, url: String): String {
         val match = N_PARAM_REGEX.find(url) ?: return url
         val prefix = match.groupValues[1]
-        val rawN = match.groupValues[2]
-        val decodedN = try {
-            URLDecoder.decode(rawN, "UTF-8")
-        } catch (_: Exception) {
-            rawN
-        }
+        val decodedN = decodeParam(match.groupValues[2])
         if (decodedN.isEmpty()) return url
-        val solvedN = solveOne("n", decodedN)
+        val solvedN = solveBatch(emptyList(), listOf(decodedN)).ns[decodedN]
+            ?: throw IllegalStateException("EJS_SOLVE_N")
         val encodedN = URLEncoder.encode(solvedN, "UTF-8").replace("+", "%20")
         return url.replaceRange(match.range, "${prefix}n=$encodedN")
     }
 
-    private fun solveOne(kind: String, challenge: String): String {
+    /** 비디오/오디오의 sig 와 n 을 중복 제거 후 단 1회 V8 호출로 일괄 해석합니다. */
+    fun solveBatch(rawSigs: List<String>, rawNs: List<String>): BatchResult {
+        val sigSet = rawSigs.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val nSet = rawNs.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (sigSet.isEmpty() && nSet.isEmpty()) return BatchResult(emptyMap(), emptyMap())
+
         if (Looper.myLooper() == Looper.getMainLooper()) {
             throw IllegalStateException("EJS_MAIN_THREAD")
         }
+
         synchronized(solveLock) {
             ensureWebViewReady()
             val (playerUrl, playerHash) = resolvePlayerMeta()
-            var pre = getCachedPreprocessed(playerHash)
-
-            if (pre.isNotEmpty()) {
-                val cachedReq = JSONObject()
-                    .put("type", "preprocessed")
-                    .put("preprocessed_player", pre)
-                    .put("requests", JSONArray().put(
-                        JSONObject()
-                            .put("type", kind)
-                            .put("challenges", JSONArray().put(challenge))
-                    ))
-                val out = runInWebView(cachedReq.toString(), SOLVE_CACHED_TIMEOUT_MS)
-                val solved = extractFirstResult(out, challenge)
-                if (solved != null) return solved
-                // 캐시 손상/불일치 시 아래에서 base.js 로 재전처리합니다.
-                clearCachedPreprocessed(playerHash)
+            if (residentHash.isNotEmpty() && residentHash != playerHash) {
+                sigCache.clear()
+                nCache.clear()
             }
 
+            val solvedSigs = LinkedHashMap<String, String>()
+            val solvedNs = LinkedHashMap<String, String>()
+            val missingSigs = ArrayList<String>()
+            val missingNs = ArrayList<String>()
+            for (s in sigSet) {
+                val hit = sigCache[s]
+                if (hit != null) solvedSigs[s] = hit else missingSigs.add(s)
+            }
+            for (n in nSet) {
+                val hit = nCache[n]
+                if (hit != null) solvedNs[n] = hit else missingNs.add(n)
+            }
+            if (missingSigs.isEmpty() && missingNs.isEmpty()) {
+                return BatchResult(solvedSigs, solvedNs)
+            }
+
+            val requestsArr = buildRequestsArray(missingSigs, missingNs)
+
+            // 1) V8 메모리 상주 캐시(~200B 왕복!)
+            if (residentHash == playerHash) {
+                val fastReq = JSONObject()
+                    .put("type", "use_cached")
+                    .put("_hash", playerHash)
+                    .put("requests", requestsArr)
+                val fastOut = runInWebViewAllowMissing(fastReq.toString(), SOLVE_CACHED_TIMEOUT_MS)
+                if (fastOut != null) {
+                    val parsed = parseBatchResponses(fastOut, missingSigs, missingNs)
+                    if (parsed != null) {
+                        cacheAndMerge(parsed, solvedSigs, solvedNs)
+                        return BatchResult(solvedSigs, solvedNs)
+                    }
+                }
+                residentHash = ""
+            }
+
+            // 2) 디스크 캐시 -> V8 메모리에 1회 시드
+            val diskPre = readPreprocessedFromDisk(playerHash)
+            if (diskPre.isNotEmpty()) {
+                val seedReq = JSONObject()
+                    .put("type", "seed_pre")
+                    .put("_hash", playerHash)
+                    .put("preprocessed_player", diskPre)
+                    .put("requests", requestsArr)
+                val seedOut = runInWebViewAllowMissing(seedReq.toString(), SOLVE_FIRST_TIMEOUT_MS)
+                if (seedOut != null) {
+                    val parsed = parseBatchResponses(seedOut, missingSigs, missingNs)
+                    if (parsed != null) {
+                        residentHash = playerHash
+                        cacheAndMerge(parsed, solvedSigs, solvedNs)
+                        return BatchResult(solvedSigs, solvedNs)
+                    }
+                }
+                deletePreprocessedFromDisk(playerHash)
+            }
+
+            // 3) 최초 1회: base.js 다운로드 -> 전처리 -> V8 메모리 상주 + 비동기 디스크 저장
             val baseJs = fetchText(playerUrl)
-            val fullReq = JSONObject()
-                .put("type", "player")
-                .put("player", baseJs)
-                .put("output_preprocessed", true)
-                .put("requests", JSONArray().put(
-                    JSONObject()
-                        .put("type", kind)
-                        .put("challenges", JSONArray().put(challenge))
-                ))
-            val out = runInWebView(fullReq.toString(), SOLVE_FIRST_TIMEOUT_MS)
             if (cachedSignatureTimestamp <= 0) {
                 SIG_TS_REGEX.find(baseJs)?.groupValues?.get(1)?.toIntOrNull()?.let { cachedSignatureTimestamp = it }
             }
-            val newPre = out.optString("preprocessed_player", "")
-            if (newPre.isNotEmpty()) {
-                saveCachedPreprocessed(playerHash, newPre)
-            }
-            return extractFirstResult(out, challenge)
-                ?: throw IllegalStateException("EJS_SOLVE_${kind.uppercase()}")
+            val fullReq = JSONObject()
+                .put("type", "player")
+                .put("_hash", playerHash)
+                .put("player", baseJs)
+                .put("output_preprocessed", true)
+                .put("requests", requestsArr)
+            val fullOut = runInWebView(fullReq.toString(), SOLVE_FIRST_TIMEOUT_MS)
+            val parsed = parseBatchResponses(fullOut, missingSigs, missingNs)
+                ?: throw IllegalStateException("EJS_SOLVE_BATCH")
+            residentHash = playerHash
+            cacheAndMerge(parsed, solvedSigs, solvedNs)
+            return BatchResult(solvedSigs, solvedNs)
         }
+    }
+
+    private fun cacheAndMerge(
+        batch: BatchResult,
+        targetSigs: MutableMap<String, String>,
+        targetNs: MutableMap<String, String>
+    ) {
+        if (sigCache.size > 256) sigCache.clear()
+        if (nCache.size > 256) nCache.clear()
+        for ((k, v) in batch.sigs) {
+            sigCache[k] = v
+            targetSigs[k] = v
+        }
+        for ((k, v) in batch.ns) {
+            nCache[k] = v
+            targetNs[k] = v
+        }
+    }
+
+    private fun buildRequestsArray(sigs: List<String>, ns: List<String>): JSONArray {
+        val arr = JSONArray()
+        if (sigs.isNotEmpty()) {
+            arr.put(JSONObject().put("type", "sig").put("challenges", JSONArray(sigs)))
+        }
+        if (ns.isNotEmpty()) {
+            arr.put(JSONObject().put("type", "n").put("challenges", JSONArray(ns)))
+        }
+        return arr
+    }
+
+    private fun parseBatchResponses(
+        out: JSONObject,
+        sigs: List<String>,
+        ns: List<String>
+    ): BatchResult? {
+        val responses = out.optJSONArray("responses") ?: return null
+        val wantTypes = ArrayList<String>()
+        if (sigs.isNotEmpty()) wantTypes.add("sig")
+        if (ns.isNotEmpty()) wantTypes.add("n")
+        if (responses.length() < wantTypes.size) return null
+
+        val outSigs = LinkedHashMap<String, String>()
+        val outNs = LinkedHashMap<String, String>()
+        for (i in wantTypes.indices) {
+            val r = responses.optJSONObject(i) ?: return null
+            if (r.optString("type") != "result") return null
+            val data = r.optJSONObject("data") ?: return null
+            if (wantTypes[i] == "sig") {
+                for (s in sigs) {
+                    val v = data.optString(s, "")
+                    if (v.isEmpty()) return null
+                    outSigs[s] = v
+                }
+            } else {
+                for (n in ns) {
+                    val v = data.optString(n, "")
+                    if (v.isEmpty()) return null
+                    outNs[n] = v
+                }
+            }
+        }
+        return BatchResult(outSigs, outNs)
+    }
+
+    private fun decodeParam(raw: String): String = try {
+        URLDecoder.decode(raw, "UTF-8")
+    } catch (_: Exception) {
+        raw
     }
 
     private fun ensureWebViewReady() {
         val ctx = appContext ?: throw IllegalStateException("EJS_NOT_INIT")
         if (!initStarted.get()) init(ctx)
         if (!webViewReady) {
-            val done = readyLatch.latch.await(WEBVIEW_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val done = readyLatch.await(WEBVIEW_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             if (!done) throw IllegalStateException("EJS_WV_TIMEOUT")
             if (!webViewReady) {
                 throw IllegalStateException("EJS_WV_INIT_${webViewInitError.ifBlank { "FAIL" }}")
             }
         }
+    }
+
+    private fun runInWebViewAllowMissing(requestJson: String, timeoutMs: Long): JSONObject? = try {
+        runInWebView(requestJson, timeoutMs)
+    } catch (e: IllegalStateException) {
+        if (e.message?.contains("PRE_MISSING") == true) null else throw e
     }
 
     private fun runInWebView(requestJson: String, timeoutMs: Long): JSONObject {
@@ -326,17 +479,6 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
             pendingRequests.remove(id)
             pendingResults.remove(id)
         }
-    }
-
-    private fun extractFirstResult(out: JSONObject, challenge: String): String? {
-        val responses = out.optJSONArray("responses") ?: return null
-        if (responses.length() == 0) return null
-        val first = responses.optJSONObject(0) ?: return null
-        if (first.optString("type") != "result") return null
-        val data = first.optJSONObject("data") ?: return null
-        if (!data.has(challenge)) return null
-        val value = data.optString(challenge, "")
-        return value.takeIf { it.isNotEmpty() }
     }
 
     private fun resolvePlayerMeta(): Pair<String, String> {
@@ -368,29 +510,15 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         return fullUrl to hash
     }
 
-    private fun getCachedPreprocessed(hash: String): String {
-        if (cachedPlayerHash == hash && cachedPreprocessed.isNotEmpty()) {
-            return cachedPreprocessed
-        }
+    private fun readPreprocessedFromDisk(hash: String): String {
         val ctx = appContext ?: return ""
         val file = File(ctx.cacheDir, "$CACHE_PREFIX$hash$CACHE_SUFFIX")
         return if (file.isFile && file.length() > 0L) {
-            try {
-                file.readText(Charsets.UTF_8).also {
-                    cachedPlayerHash = hash
-                    cachedPreprocessed = it
-                }
-            } catch (_: Exception) {
-                ""
-            }
-        } else {
-            ""
-        }
+            try { file.readText(Charsets.UTF_8) } catch (_: Exception) { "" }
+        } else ""
     }
 
-    private fun saveCachedPreprocessed(hash: String, content: String) {
-        cachedPlayerHash = hash
-        cachedPreprocessed = content
+    private fun savePreprocessedToDisk(hash: String, content: String) {
         val ctx = appContext ?: return
         try {
             val dir = ctx.cacheDir
@@ -404,22 +532,16 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
             tmp.writeText(content, Charsets.UTF_8)
             tmp.renameTo(dst)
         } catch (_: Exception) {
-            // 디스크 캐시 실패는 메모리 캐시로 계속 진행
         }
     }
 
-    private fun clearCachedPreprocessed(hash: String) {
-        if (cachedPlayerHash == hash) cachedPreprocessed = ""
+    private fun deletePreprocessedFromDisk(hash: String) {
         val ctx = appContext ?: return
-        try {
-            File(ctx.cacheDir, "$CACHE_PREFIX$hash$CACHE_SUFFIX").delete()
-        } catch (_: Exception) {
-        }
+        try { File(ctx.cacheDir, "$CACHE_PREFIX$hash$CACHE_SUFFIX").delete() } catch (_: Exception) {}
     }
 
-    private fun readAsset(ctx: Context, path: String): String {
-        return ctx.assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
-    }
+    private fun readAsset(ctx: Context, path: String): String =
+        ctx.assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
 
     private fun fetchText(urlString: String): String {
         val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
