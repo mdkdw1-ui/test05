@@ -521,8 +521,11 @@ class VideoPlayerActivity : AppCompatActivity() {
                     return
                 }
                 if (sel != null && sel.source == StreamSource.SERVER && !stage0PlaybackFailed) {
-                    // 서버가 해석한 googlevideo URL은 서버 IP에 묶여 폰에서 403(BAD_HTTP_STATUS)이 날 수 있습니다.
-                    // 같은 URL 재시도 대신 폰 WebView 세션으로 다시 추출(Stage 1)해 폰 IP 기준 URL을 받습니다.
+                    if (httpCode == 403) {
+                        markSrv403Skipped(currentVideoId)
+                        if (bgSrvVideoId == currentVideoId) bgSrvOutcome = null
+                        PlaybackDebugLog.add("SRV", "skip_10m id=$currentVideoId")
+                    }
                     stage0PlaybackFailed = true
                     // 실패한 스트림 URL 이 프리페치 캐시에 남아 다음 재생에서 또 쓰이지 않게 지웁니다.
                     StreamPrefetchCache.invalidate(currentVideoId)
@@ -834,7 +837,7 @@ class VideoPlayerActivity : AppCompatActivity() {
             ServerResolverRules.DEFAULT_MAX_HEIGHT,
             nowMs
         )
-        if (cached != null) {
+        if (cached != null && !(cached.selection.source == StreamSource.SERVER && isSrv403Skipped(currentVideoId))) {
             if (cached.selection.source == StreamSource.PHONE) {
                 // v1.22: 폰 직접 인증 InnerTube 성공 결과를 인메모리 캐시에서 즉시 재생(서버 호출 0).
                 diagnostics = diagnostics.copy(
@@ -875,6 +878,12 @@ class VideoPlayerActivity : AppCompatActivity() {
         // 직접 호출해 HD 평문 URL 을 즉시 받습니다(서버 oravm1 요청 0회, 예산 4.5초).
         // 실패/암호화/저화질이면 지체 없이 기존 서버 Stage 0 → Stage 1 → Stage 2 → 웹 폴백으로 내려갑니다.
         diagnostics = diagnostics.copy(prefetch = "MISS")
+        if (isSrv403Skipped(currentVideoId)) {
+            PlaybackDebugLog.add("SRV", "direct_stage1 id=$currentVideoId")
+            loadingText.text = "웹 세션으로 준비 중…"
+            startExtraction(0)
+            return
+        }
         loadingText.text = "즉시 재생 준비 중…"
         if (ServerResolverRules.isActive(serverConfig)) {
             warmServerForCurrentVideo(serverConfig, currentVideoId)
@@ -1027,6 +1036,10 @@ class VideoPlayerActivity : AppCompatActivity() {
 
     private fun startBgHdUpgrade(config: ServerResolverConfig, videoId: String) {
         if (destroyed || !ServerResolverRules.isActive(config)) return
+        if (isSrv403Skipped(videoId)) {
+            PlaybackDebugLog.add("SRV", "warm_skip id=$videoId")
+            return
+        }
         bgUpgradeToken++
         val token = bgUpgradeToken
         bgUpgradeVideoId = videoId
@@ -2311,6 +2324,13 @@ class VideoPlayerActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val SRV_403_SKIP_MS = 10L * 60L * 1000L
+        private val srv403SkipUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private fun isSrv403Skipped(videoId: String): Boolean =
+            (srv403SkipUntil[videoId] ?: 0L) > System.currentTimeMillis()
+        private fun markSrv403Skipped(videoId: String) {
+            if (videoId.isNotBlank()) srv403SkipUntil[videoId] = System.currentTimeMillis() + SRV_403_SKIP_MS
+        }
         const val EXTRA_FROM_PLAYER = "extra_from_player"
 
         const val PLAYER_UA =
