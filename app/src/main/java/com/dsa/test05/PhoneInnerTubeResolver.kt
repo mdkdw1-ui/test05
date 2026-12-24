@@ -475,6 +475,7 @@ object PhoneInnerTubeResolver {
             return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedNow, client = client.clientName, detail = "IO_ERR") to null
         }
         if (result.statusCode !in 200..299) {
+            PlaybackDebugLog.add("ITUBE", "c=${client.clientName} http=${result.statusCode} ms=$elapsedNow")
             return PhoneInnerTubeOutcome.Failure(
                 STATUS_HTTP_ERR,
                 elapsedNow,
@@ -483,6 +484,8 @@ object PhoneInnerTubeResolver {
             ) to null
         }
         val outcome = evaluateResponse(result.body, preferHeight, elapsedNow, client)
+        val stsTag = if (client.clientName == "WEB_CREATOR") (signatureTimestamp ?: 0).toString() else "na"
+        PlaybackDebugLog.add("ITUBE", "c=${client.clientName} http=${result.statusCode} sts=$stsTag st=${outcome.status} ms=$elapsedNow")
         if (outcome is PhoneInnerTubeOutcome.Failure &&
             (outcome.status == STATUS_CIPHER_ONLY || outcome.status == STATUS_LOW_RES_ONLY) &&
             result.body.isNotBlank()

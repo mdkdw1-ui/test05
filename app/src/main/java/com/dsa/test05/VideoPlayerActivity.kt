@@ -46,6 +46,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -149,6 +150,9 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var awaitingPhoneIt = false
     private var phoneItToken = 0
     private var phonePlaybackFailed = false
+    private var phoneForceNoCookie = false
+    private var phoneTriedCookieToggle = false
+    private var phoneTriedFreshSts = false
     private var lastPhoneErrorDetail = ""
     private var bgUpgradeToken = 0
     private var bgUpgradeVideoId = ""
@@ -251,7 +255,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         btnSpeed.setOnClickListener { cycleSpeed() }
         btnQuality.setOnClickListener { showQualityMenu() }
         btnQuality.setOnLongClickListener {
-            toast(lastSourceText.ifBlank { "ExoPlayer" })
+            showDiagnosticsDialog()
             true
         }
         btnRotate.setOnClickListener { toggleOrientation() }
@@ -372,6 +376,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                             startupMeasured = true
                             val ms = (SystemClock.elapsedRealtime() - loadStartedAtMs).coerceAtLeast(0L)
                             diagnostics = diagnostics.copy(startupMs = ms)
+                            PlaybackDebugLog.add("READY", "id=$currentVideoId src=${currentSelection?.source} h=${currentSelection?.height} startupMs=$ms noCookie=$phoneForceNoCookie")
                         }
                         firstReadyForLoad = true
                         updatePlayUi()
@@ -403,9 +408,68 @@ class VideoPlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (destroyed) return
                 val code = CapturedStreamRules.sanitizeToken(error.errorCodeName.orEmpty()).ifBlank { "PLAYER_ERROR" }
-                diagnostics = diagnostics.copy(status = "PLAYER_ERROR", error = code)
                 val sel = currentSelection
+                var httpCode = 0
+                var failTrack = "unknown"
+                var failUrlSummary = ""
+                var respCT = ""
+                var c: Throwable? = error.cause
+                var hops = 0
+                while (c != null && hops < 6) {
+                    if (c is HttpDataSource.InvalidResponseCodeException) {
+                        httpCode = c.responseCode
+                        val uriStr = c.dataSpec.uri.toString()
+                        failUrlSummary = PlaybackDebugLog.summarizeUrl(uriStr)
+                        respCT = c.headerFields["Content-Type"]?.firstOrNull().orEmpty().take(24)
+                        failTrack = when (sel) {
+                            is StreamSelection.Merged -> when {
+                                uriStr == sel.videoUrl -> "video"
+                                uriStr == sel.audioUrl -> "audio"
+                                else -> "merged_other"
+                            }
+                            is StreamSelection.Progressive -> "progressive"
+                            else -> "other"
+                        }
+                        break
+                    }
+                    c = c.cause
+                    hops++
+                }
+                val errTag = if (httpCode > 0) "${code}_$httpCode" else code
+                diagnostics = diagnostics.copy(status = "PLAYER_ERROR", error = errTag)
+                PlaybackDebugLog.add(
+                    "EXO_ERR",
+                    "src=${sel?.source} code=$code http=$httpCode track=$failTrack noCookie=$phoneForceNoCookie " +
+                        "ct=$respCT ${EjsWebViewCipherDecipher.lastMetaSummary()} $failUrlSummary"
+                )
                 if (sel != null && sel.source == StreamSource.PHONE && !phonePlaybackFailed) {
+                    if (httpCode == 403 && !phoneTriedCookieToggle) {
+                        phoneTriedCookieToggle = true
+                        phoneForceNoCookie = !phoneForceNoCookie
+                        val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                        PlaybackDebugLog.add("RETRY", "phone_cookie_toggle noCookie=$phoneForceNoCookie")
+                        applySelection(sel, pos.coerceAtLeast(0L), announceResume = false, showLoading = true)
+                        return
+                    }
+                    if (httpCode == 403 && !phoneTriedFreshSts) {
+                        phoneTriedFreshSts = true
+                        StreamPrefetchCache.invalidate(currentVideoId)
+                        EjsWebViewCipherDecipher.forceRefreshMeta()
+                        val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                        if (pos > pendingStartMs) pendingStartMs = pos
+                        currentSelection = null
+                        PlaybackDebugLog.add("RETRY", "phone_fresh_sts")
+                        val retryCfg = ServerResolverStore(this@VideoPlayerActivity).load()
+                        startPhoneInnerTube(
+                            serverConfig = retryCfg,
+                            videoId = currentVideoId,
+                            preferHeight = null,
+                            keepPos = pendingStartMs,
+                            restorePlay = true,
+                            qualitySwitch = false
+                        )
+                        return
+                    }
                     // 폰에서 직접 인증해 받은 스트림이 403/오류로 막히면 캐시를 지우고
                     // 기존 서버 Stage 0 → Stage 1 → Stage 2 → 웹 폴백 순서로 한 번 내려갑니다.
                     phonePlaybackFailed = true
@@ -705,6 +769,10 @@ class VideoPlayerActivity : AppCompatActivity() {
         playerErrorRetried = false
         stage0PlaybackFailed = false
         phonePlaybackFailed = false
+        phoneForceNoCookie = false
+        phoneTriedCookieToggle = false
+        phoneTriedFreshSts = false
+        PlaybackDebugLog.add("LOAD", "id=$currentVideoId")
         lastPhoneErrorDetail = ""
         cancelBgUpgrade()
         lastSourceText = ""
@@ -869,6 +937,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                     maxAvailHeight = outcome.qualities.maxOfOrNull { it.height } ?: outcome.height,
                     phoneIT = diag
                 )
+                PlaybackDebugLog.add("PHONE_OK", "id=$currentVideoId diag=$diag client=${outcome.client} ${EjsWebViewCipherDecipher.lastMetaSummary()}")
                 if (!qualitySwitch && preferHeight == null && outcome.height >= PhoneInnerTubeResolver.MIN_HD_HEIGHT) {
                     // HD 성공 결과만 인메모리 캐시에 저장해 뒤로 가기·재시청을 즉시 HD 재생으로 만듭니다.
                     StreamPrefetchCache.put(
@@ -897,6 +966,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                     24
                 )
                 lastPhoneErrorDetail = safeDetail
+                PlaybackDebugLog.add("PHONE_FAIL", "id=$currentVideoId diag=$diag detail=$safeDetail ${EjsWebViewCipherDecipher.lastMetaSummary()}")
                 diagnostics = diagnostics.copy(phoneIT = diag, error = safeDetail)
                 if (qualitySwitch) {
                     // 재생 중이던 화면은 그대로 두고 안내만 합니다.
@@ -1487,20 +1557,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private fun showDiagnosticsDialog() {
         syncCaptureDiagnostics()
         val log = diagnostics.toShortLog().ifBlank { "진단 정보가 없습니다" }
-        AlertDialog.Builder(this)
-            .setTitle("재생 진단")
-            .setMessage(log)
-            .setPositiveButton("복사") { _, _ ->
-                try {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("test05 진단", log))
-                    toast("진단 로그를 복사했습니다")
-                } catch (_: Exception) {
-                    toast("복사하지 못했습니다")
-                }
-            }
-            .setNegativeButton("닫기", null)
-            .show()
+        PlaybackDebugLogUi.showDialog(this, log)
     }
 
     private fun applySelection(
@@ -1527,7 +1584,9 @@ class VideoPlayerActivity : AppCompatActivity() {
         val headers = LinkedHashMap<String, String>()
         headers["Referer"] = captured["Referer"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com/"
         headers["Origin"] = captured["Origin"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com"
-        if (cookie.isNotBlank()) headers["Cookie"] = cookie
+        val sendCookie = cookie.isNotBlank() && !(selection.source == StreamSource.PHONE && phoneForceNoCookie)
+        if (sendCookie) headers["Cookie"] = cookie
+        PlaybackDebugLog.add("APPLY", "src=${selection.source} h=${selection.height} sendCookie=$sendCookie origin=${headers["Origin"]} ref=${headers["Referer"]}")
         val userAgent = captured["User-Agent"]?.takeIf { it.isNotBlank() } ?: PLAYER_UA
 
         val httpFactory = DefaultHttpDataSource.Factory()

@@ -398,20 +398,7 @@ class YouTubeWebActivity : AppCompatActivity() {
     /** 플레이어 단계에서 넘어온 진단 로그를 1탭으로 확인·복사합니다(쿠키·토큰·URL 없음). */
     private fun showDiagnosticsDialog() {
         val log = diagnosticsLog.ifBlank { "진단 정보가 없습니다" }
-        AlertDialog.Builder(this)
-            .setTitle("재생 진단")
-            .setMessage(log)
-            .setPositiveButton("복사") { _, _ ->
-                try {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("test05 진단", log))
-                    toast("진단 로그를 복사했습니다")
-                } catch (_: Exception) {
-                    toast("복사하지 못했습니다")
-                }
-            }
-            .setNegativeButton("닫기", null)
-            .show()
+        PlaybackDebugLogUi.showDialog(this, log)
     }
 
     private fun applySystemBarAppearance() {

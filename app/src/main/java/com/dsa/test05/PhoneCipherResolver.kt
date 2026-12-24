@@ -260,6 +260,13 @@ object PhoneCipherHelper {
                 source = StreamSource.PHONE,
                 httpHeaders = headers
             )
+            PlaybackDebugLog.add(
+                "CIPHER",
+                "client=${client.clientName} kind=merged h=${chosenVideo.height} " +
+                    "v=[${PlaybackDebugLog.summarizeUrl(vRes.first)}] " +
+                    "a=[${PlaybackDebugLog.summarizeUrl(aRes.first)}] " +
+                    "vSp=${chosenVideo.cipherSp} vS=${chosenVideo.cipherS.length} aS=${chosenAudio.cipherS.length}"
+            )
             kind = PhoneInnerTubeResolver.KIND_MERGED
         } else {
             val prog = if (chosenVideo.isMuxed) chosenVideo else (progressiveVideos.firstOrNull() ?: return fail("NO_AUD"))
@@ -275,6 +282,12 @@ object PhoneCipherHelper {
                 autoLabel = autoBest.qualityLabel.ifBlank { "${autoBest.height}p" },
                 source = StreamSource.PHONE,
                 httpHeaders = headers
+            )
+            PlaybackDebugLog.add(
+                "CIPHER",
+                "client=${client.clientName} kind=prog h=${prog.height} " +
+                    "p=[${PlaybackDebugLog.summarizeUrl(pRes.first)}] " +
+                    "pSp=${prog.cipherSp} pS=${prog.cipherS.length}"
             )
             kind = PhoneInnerTubeResolver.KIND_PROGRESSIVE
         }
@@ -320,7 +333,7 @@ object PhoneCipherHelper {
                 val sig = batch.sigs[fmt.cipherS] ?: return null to "S_EMPTY"
                 val sep = if (url.contains('?')) '&' else '?'
                 val sp = URLEncoder.encode(fmt.cipherSp.ifBlank { "signature" }, "UTF-8")
-                val encSig = URLEncoder.encode(sig, "UTF-8")
+                val encSig = URLEncoder.encode(sig, "UTF-8").replace("+", "%20").replace("%7E", "~")
                 url = "$url$sep$sp=$encSig"
             }
             if (nMatch != null && rawN.isNotEmpty()) {
@@ -349,7 +362,7 @@ object PhoneCipherHelper {
             if (sig.isBlank()) return null to "S_EMPTY"
             val sep = if (url.contains('?')) '&' else '?'
             val sp = URLEncoder.encode(fmt.cipherSp.ifBlank { "signature" }, "UTF-8")
-            val encSig = URLEncoder.encode(sig, "UTF-8")
+            val encSig = URLEncoder.encode(sig, "UTF-8").replace("+", "%20").replace("%7E", "~")
             url = "$url$sep$sp=$encSig"
         }
         if (N_PARAM_REGEX.containsMatchIn(url)) {

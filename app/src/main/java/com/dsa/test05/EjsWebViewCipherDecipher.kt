@@ -55,7 +55,7 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
 
     private val JS_URL_REGEX = Regex(""""jsUrl"\s*:\s*"([^"]+)"""")
     private val STS_REGEX = Regex(""""STS"\s*:\s*(\d+)""")
-    private val SIG_TS_REGEX = Regex("""signatureTimestamp[:=]\s*(\d+)""")
+    private val SIG_TS_REGEX = Regex("""signatureTimestamp"?\s*[:=]\s*(\d+)""")
     private val PLAYER_HASH_REGEX = Regex("""/s/player/([a-fA-F0-9]{6,16})/""")
     private val N_PARAM_REGEX = Regex("""([?&])n=([^&#]+)""")
     private val SCRIPT_CLOSE_REGEX = Regex("</script", RegexOption.IGNORE_CASE)
@@ -80,6 +80,18 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
     @Volatile private var cachedPlayerHash: String = ""
     @Volatile private var cachedPlayerAtMs: Long = 0L
     @Volatile private var cachedSignatureTimestamp: Int = 0
+    @Volatile private var lastStsSource: String = "none"
+
+    fun cachedSts(): Int = cachedSignatureTimestamp
+    fun currentPlayerHash(): String = cachedPlayerHash
+    fun lastMetaSummary(): String = "hash=${cachedPlayerHash.ifBlank { "none" }} sts=$cachedSignatureTimestamp src=$lastStsSource"
+
+    fun forceRefreshMeta() {
+        cachedPlayerAtMs = 0L
+        cachedSignatureTimestamp = 0
+        lastStsSource = "refresh"
+        PlaybackDebugLog.add("EJS", "forceRefreshMeta")
+    }
     @Volatile private var residentHash: String = ""
 
     data class BatchResult(
@@ -241,19 +253,28 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return cachedSignatureTimestamp.takeIf { it > 0 }
         }
+        val t0 = System.currentTimeMillis()
         return try {
-            val (playerUrl, _) = resolvePlayerMeta()
+            val (playerUrl, hash) = resolvePlayerMeta()
             if (cachedSignatureTimestamp > 0) {
-                cachedSignatureTimestamp
-            } else {
-                val baseJs = fetchText(playerUrl)
-                val sts = SIG_TS_REGEX.find(baseJs)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                if (sts > 0) {
-                    cachedSignatureTimestamp = sts
-                    sts
-                } else null
+                PlaybackDebugLog.add("EJS", "sts=$cachedSignatureTimestamp src=$lastStsSource hash=$hash ms=${System.currentTimeMillis() - t0}")
+                return cachedSignatureTimestamp
             }
-        } catch (_: Exception) {
+            val baseJs = fetchText(playerUrl)
+            val sts = SIG_TS_REGEX.find(baseJs)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            if (sts > 0) {
+                cachedSignatureTimestamp = sts
+                lastStsSource = "basejs"
+                PlaybackDebugLog.add("EJS", "sts=$sts src=basejs hash=$hash ms=${System.currentTimeMillis() - t0}")
+                sts
+            } else {
+                lastStsSource = "missing"
+                PlaybackDebugLog.add("EJS", "sts=MISSING hash=$hash baseLen=${baseJs.length} ms=${System.currentTimeMillis() - t0}")
+                null
+            }
+        } catch (e: Exception) {
+            lastStsSource = "err"
+            PlaybackDebugLog.add("EJS", "sts=ERR_${e.javaClass.simpleName} ms=${System.currentTimeMillis() - t0}")
             cachedSignatureTimestamp.takeIf { it > 0 }
         }
     }
@@ -501,8 +522,10 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
             ?: SIG_TS_REGEX.find(html)?.groupValues?.get(1))?.toIntOrNull() ?: 0
         if (sts > 0) {
             cachedSignatureTimestamp = sts
+            lastStsSource = "watch"
         } else if (cachedPlayerHash != hash) {
             cachedSignatureTimestamp = 0
+            lastStsSource = "none"
         }
         cachedPlayerUrl = fullUrl
         cachedPlayerHash = hash
