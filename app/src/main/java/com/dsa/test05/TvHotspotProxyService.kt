@@ -31,12 +31,15 @@ class TvHotspotProxyService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             TvHotspotStore(this).save(TvHotspotStore(this).load().copy(enabled = false))
+            TvDlnaServer.stop()
             stopSelf(); return START_NOT_STICKY
         }
         TvHotspotProxyServer.init(applicationContext)
         val cfg = TvHotspotStore(this).load()
         PhoneNetworkProvider.applyConfig(cfg)
         TvHotspotProxyServer.start(cfg.port)
+        // TV 서버가 켜져 있을 때만 가벼운 DLNA/UPnP SSDP 응답기 시작(실패해도 HTTP 서버는 정상).
+        if (TvHotspotProxyServer.isRunning()) TvDlnaServer.start(applicationContext, TvHotspotProxyServer.currentPort())
         if (cfg.shareMyInternetHotspot) LocalHotspotController.stop() else LocalHotspotController.start(applicationContext)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(
@@ -57,6 +60,7 @@ class TvHotspotProxyService : Service() {
     }
 
     override fun onDestroy() {
+        TvDlnaServer.stop()
         TvHotspotProxyServer.stop(); LocalHotspotController.stop()
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         wakeLock = null; super.onDestroy()

@@ -54,7 +54,12 @@ sealed class PhoneInnerTubeOutcome {
         val qualities: List<QualityOption>,
         val httpHeaders: Map<String, String>,
         val client: String,
-        override val elapsedMs: Long
+        override val elapsedMs: Long,
+        /**
+         * TV 단일 MP4 우선 모드용 보조 후보: 같은 응답에 평문 progressive(영상+오디오 한 파일)가 있으면
+         * 그 선택을 담습니다. 폰 재생 선택([selection])과 [kind]/[height] 는 그대로 유지됩니다.
+         */
+        val progressive: StreamSelection.Progressive? = null
     ) : PhoneInnerTubeOutcome() {
         override val status: String get() = PhoneInnerTubeResolver.STATUS_OK
 
@@ -584,6 +589,10 @@ object PhoneInnerTubeResolver {
         )
         val selection = withPhoneSource(chosen, headers)
         val kind = if (selection is StreamSelection.Merged) KIND_MERGED else KIND_PROGRESSIVE
+        // 폰 재생 선택은 그대로 두고, TV용 단일 MP4(progressive) 후보만 보조로 함께 담습니다.
+        val progressive = StreamSelector.selectProgressive(body)
+            ?.copy(source = StreamSource.PHONE, httpHeaders = headers)
+            ?: (selection as? StreamSelection.Progressive)
         return PhoneInnerTubeOutcome.Success(
             selection = selection,
             height = selection.height,
@@ -592,7 +601,8 @@ object PhoneInnerTubeResolver {
             qualities = selection.qualities,
             httpHeaders = headers,
             client = client.clientName,
-            elapsedMs = elapsedMs
+            elapsedMs = elapsedMs,
+            progressive = progressive
         )
     }
 

@@ -36,6 +36,7 @@ object TvHotspotDialog {
         val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, dp(activity, 12), pad, dp(activity, 8)) }
         val swOn = MaterialSwitch(activity).apply { text = "TV 연결 서버 사용 (0.0.0.0:${init.port})"; isChecked = init.enabled; textSize = 15f }
         val swMi = MaterialSwitch(activity).apply { text = "MyInternet 켜져 있음 (핫스팟 공유)"; isChecked = init.shareMyInternetHotspot; textSize = 15f }
+        val swProg = MaterialSwitch(activity).apply { text = "TV 단일 MP4 우선 (소리·싱크 안정, 기본 ON)"; isChecked = init.preferProgressiveForTv; textSize = 15f }
         val hint = TextView(activity).apply { textSize = 12f; setTextColor(Color.parseColor("#6B7280")); setPadding(0, dp(activity, 2), 0, dp(activity, 8)) }
         val box = TextView(activity).apply {
             typeface = Typeface.MONOSPACE; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -44,18 +45,24 @@ object TvHotspotDialog {
         }
         val guide = TextView(activity).apply { textSize = 13f; setPadding(0, dp(activity, 10), 0, 0); setLineSpacing(0f, 1.25f) }
         val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(activity, 8), 0, 0) }
+        val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(activity, 4), 0, 0) }
         val btnCopy = Button(activity).apply { text = "TV 주소 복사" }
         val btnBat = Button(activity).apply { text = "배터리 제외" }
+        val btnCopyM3u = Button(activity).apply { text = "M3U 주소 복사" }
         val btnSys = Button(activity).apply { text = "폰 기본 핫스팟 설정 (보조)" }
         row.addView(btnCopy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(btnBat, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row2.addView(btnCopyM3u, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
         fun isBatOff() = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || (activity.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(activity.packageName)
         fun refresh() {
             val mi = swMi.isChecked
             hint.text = if (mi) "ON: MyInternet 핫스팟 공유(충돌 방지·권한 불필요)" else "OFF: 앱이 임시 핫스팟을 자동 켜고 이름·비번 표시"
             val url = TvHotspotProxyServer.detectLanUrls().first()
+            val m3u = "${url}playlist.m3u"
             val mb = String.format(Locale.US, "%.1f", TvHotspotProxyServer.servedMegabytes())
+            val dlna = if (TvDlnaServer.isRunning()) "켜짐 (TV 미디어 앱에 '여행 동영상 TV' 표시)"
+                else if (TvDlnaServer.lastError.isNotBlank()) "꺼짐 (${TvDlnaServer.lastError})" else "꺼짐"
             box.text = buildString {
                 appendLine("서버: ${if (TvHotspotProxyServer.isRunning()) "실행 중 (0.0.0.0:${TvHotspotProxyServer.currentPort()})" else "꺼짐"}")
                 appendLine("경로: ${PhoneNetworkProvider.routeLabel()}")
@@ -66,6 +73,8 @@ object TvHotspotDialog {
                     if (LocalHotspotController.passphrase.isNotBlank()) appendLine("비밀번호: ${LocalHotspotController.passphrase}")
                 }
                 appendLine("TV 주소: $url")
+                appendLine("M3U 주소: $m3u")
+                appendLine("DLNA/UPnP: $dlna")
                 appendLine("연결: ${TvHotspotProxyServer.activeCount()} · 전송: ${mb}MB · 배터리: ${if (isBatOff()) "제외됨" else "제한 가능"}")
                 append("현재 영상: ${TvHotspotProxyServer.currentVideoTitle().ifBlank { "없음" }}")
                 if (!mi && LocalHotspotController.lastError.isNotBlank()) append("\n안내: ${LocalHotspotController.lastError}")
@@ -77,7 +86,9 @@ object TvHotspotDialog {
                 appendLine("1. TV 설정 > 네트워크 및 인터넷 맨 위 Wi-Fi 목록에서 [$ssid] 선택")
                 appendLine("2. 비밀번호 입력 (위 비밀번호 그대로). IP 설정은 DHCP(자동), 프록시는 없음 그대로 두세요.")
                 appendLine("3. IP 설정·프록시 설정·WoW·WoL은 건드리지 마세요. '이더넷 연결되지 않음'은 Wi-Fi 사용 시 정상입니다.")
-                append("4. 연결되면 TV 브라우저 주소창에 $url 입력")
+                appendLine("4. 브라우저 없이: TV 기본 미디어 앱(DLNA)에서 '여행 동영상 TV' 선택 → 동영상 선택")
+                appendLine("5. VLC/Kodi 등: 네트워크 스트림에 M3U 주소($m3u) 추가")
+                append("6. 브라우저 폴백: TV 브라우저 주소창에 $url 입력")
             }
             btnBat.text = if (isBatOff()) "배터리 제외됨" else "배터리 제외"
         }
@@ -89,6 +100,11 @@ object TvHotspotDialog {
             val url = TvHotspotProxyServer.detectLanUrls().first()
             (activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("TV 주소", url))
             Toast.makeText(activity, "복사됨: $url", Toast.LENGTH_SHORT).show()
+        }
+        btnCopyM3u.setOnClickListener {
+            val m3u = "${TvHotspotProxyServer.detectLanUrls().first()}playlist.m3u"
+            (activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("M3U 주소", m3u))
+            Toast.makeText(activity, "복사됨: $m3u", Toast.LENGTH_SHORT).show()
         }
         btnBat.setOnClickListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -102,7 +118,7 @@ object TvHotspotDialog {
             }
         }
 
-        root.addView(swOn); root.addView(swMi); root.addView(hint); root.addView(box); root.addView(guide); root.addView(row); root.addView(btnSys)
+        root.addView(swOn); root.addView(swMi); root.addView(swProg); root.addView(hint); root.addView(box); root.addView(guide); root.addView(row); root.addView(row2); root.addView(btnSys)
         refresh()
         val handler = Handler(Looper.getMainLooper())
         lateinit var ticker: Runnable
@@ -111,7 +127,7 @@ object TvHotspotDialog {
         d.setOnDismissListener { LocalHotspotController.removeListener(l); handler.removeCallbacks(ticker) }
         d.setOnShowListener {
             d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val cfg = TvHotspotConfig(swOn.isChecked, swMi.isChecked, init.port)
+                val cfg = TvHotspotConfig(swOn.isChecked, swMi.isChecked, init.port, swProg.isChecked)
                 store.save(cfg); PhoneNetworkProvider.applyConfig(cfg)
                 if (cfg.enabled) {
                     if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -123,6 +139,7 @@ object TvHotspotDialog {
                     }
                     TvHotspotProxyService.startService(activity)
                 } else {
+                    TvDlnaServer.stop()
                     TvHotspotProxyService.stopService(activity); TvHotspotProxyServer.stop(); LocalHotspotController.stop()
                 }
                 refresh(); onChanged?.invoke()

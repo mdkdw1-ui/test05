@@ -241,6 +241,33 @@ object StreamSelector {
     }
 
     /**
+     * TV 단일 MP4 우선 모드용 보조 선택: `formats`(영상+오디오 한 파일) 중 평문 URL 이 있는 최고 화질.
+     * 폰 재생의 [select] 선택(적응형 Merged 우선)은 바꾸지 않고, TV 서버가 소리·싱크가 안정적인
+     * 단일 MP4 후보를 함께 쓰기 위한 용도입니다. 없으면 null.
+     */
+    fun selectProgressive(playerResponseJson: String?, preferHeight: Int? = null): StreamSelection.Progressive? {
+        val parsed = parse(playerResponseJson)
+        if (!parsed.found || parsed.status != "OK") return null
+        val sd = parsed.streamingData ?: return null
+        val muxed = sd.formats.filter {
+            it.isVideo && it.hasPlainUrl && it.height > 0 && videoCodecRank(it) < UNSUPPORTED
+        }
+        if (muxed.isEmpty()) return null
+        val sorted = muxed.sortedWith(VIDEO_ORDER)
+        val auto = sorted.first()
+        val chosen = preferHeight?.let { h -> sorted.firstOrNull { it.height == h } } ?: auto
+        return StreamSelection.Progressive(
+            url = chosen.url,
+            height = chosen.height,
+            qualityLabel = qualityLabel(chosen),
+            codec = videoCodecFamily(chosen),
+            qualities = qualitiesFrom(sorted),
+            autoHeight = auto.height,
+            autoLabel = qualityLabel(auto)
+        )
+    }
+
+    /**
      * streamingData 전체를 요약합니다(cipher 개수, 최고 가용 해상도, 최고 cipher 해상도, itag 메타 맵).
      * Stage 2 진입 판단과 가로챈 후보의 메타 교차 매칭에 쓰입니다.
      */
