@@ -134,6 +134,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var lastSourceText = ""
     private var playerErrorRetried = false
     private var stage0PlaybackFailed = false
+    private var serverProxyTried = false
 
     private val policy = PlayerFallbackPolicy()
     private var fallbackInProgress = false
@@ -526,6 +527,28 @@ class VideoPlayerActivity : AppCompatActivity() {
                     return
                 }
                 if (sel != null && sel.source == StreamSource.SERVER && !stage0PlaybackFailed) {
+                    if (httpCode == 403 && !serverProxyTried) {
+                        val pCfg = ServerResolverStore(this@VideoPlayerActivity).load()
+                        val pBase = ServerResolverRules.normalizeBaseUrl(pCfg.baseUrl)
+                        if (pBase != null && pCfg.apiToken.isNotBlank() && ServerResolverRules.isActive(pCfg)) {
+                            serverProxyTried = true
+                            val mh = ServerResolverRules.DEFAULT_MAX_HEIGHT
+                            val vProxy = "$pBase/private-proxy?video_id=$currentVideoId&track=video&max_height=$mh"
+                            val aProxy = "$pBase/private-proxy?video_id=$currentVideoId&track=audio&max_height=$mh"
+                            val pHdrs = mapOf(ServerResolverRules.HEADER_API_KEY to pCfg.apiToken)
+                            val proxied: StreamSelection = when (sel) {
+                                is StreamSelection.Merged -> sel.copy(videoUrl = vProxy, audioUrl = aProxy, httpHeaders = pHdrs)
+                                is StreamSelection.Progressive -> sel.copy(url = vProxy, httpHeaders = pHdrs)
+                                else -> sel
+                            }
+                            if (proxied !== sel) {
+                                val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                                PlaybackDebugLog.add("SRV", "proxy_fb id=$currentVideoId")
+                                applySelection(proxied, pos.coerceAtLeast(0L), announceResume = false, showLoading = true)
+                                return
+                            }
+                        }
+                    }
                     if (httpCode == 403) {
                         markSrv403Skipped(currentVideoId)
                         if (bgSrvVideoId == currentVideoId) bgSrvOutcome = null
@@ -799,6 +822,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         startupMeasured = false
         playerErrorRetried = false
         stage0PlaybackFailed = false
+        serverProxyTried = false
         phonePlaybackFailed = false
         phoneForceNoCookie = false
         phoneTriedCookieToggle = false
@@ -1764,6 +1788,10 @@ class VideoPlayerActivity : AppCompatActivity() {
         val sendCookie = cookie.isNotBlank() && !(selection.source == StreamSource.PHONE && phoneForceNoCookie)
         if (sendCookie) headers["Cookie"] = cookie
         PlaybackDebugLog.add("APPLY", "src=${selection.source} h=${selection.height} sendCookie=$sendCookie origin=${headers["Origin"]} ref=${headers["Referer"]}")
+        captured[ServerResolverRules.HEADER_API_KEY]?.takeIf { it.isNotBlank() }?.let { apiKey ->
+            headers[ServerResolverRules.HEADER_API_KEY] = apiKey
+            headers.remove("Cookie")
+        }
         val userAgent = captured["User-Agent"]?.takeIf { it.isNotBlank() } ?: PLAYER_UA
 
         val httpFactory: DataSource.Factory = if (selection.source == StreamSource.PHONE || selection.source == StreamSource.SERVER) {
