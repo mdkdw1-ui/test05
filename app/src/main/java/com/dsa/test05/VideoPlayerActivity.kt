@@ -377,6 +377,11 @@ class VideoPlayerActivity : AppCompatActivity() {
         playerView.player = exo
 
         exo.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (destroyed) return
+                val ms = if (loadStartedAtMs > 0L) (SystemClock.elapsedRealtime() - loadStartedAtMs).coerceAtLeast(0L) else 0L
+                PlaybackDebugLog.add("FRAME", "id=$currentVideoId src=${currentSelection?.source?.name ?: "none"} ms=$ms")
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (destroyed) return
                 when (playbackState) {
@@ -1815,12 +1820,15 @@ class VideoPlayerActivity : AppCompatActivity() {
                 }
                 is StreamSelection.WebFallback -> return
             }
-            exo.setMediaSource(source)
+            if (startAtMs > 0L) {
+                exo.setMediaSource(source, startAtMs)
+            } else {
+                exo.setMediaSource(source)
+            }
             exo.playbackParameters = PlaybackParameters(currentSpeed)
             exo.prepare()
             val sourceLabel = sourceLabelFor(selection.source)
             if (startAtMs > 0L) {
-                exo.seekTo(startAtMs)
                 if (announceResume) {
                     toast("이어보기 ${formatDuration(startAtMs)} · ${selection.qualityLabel} ($sourceLabel)")
                 }

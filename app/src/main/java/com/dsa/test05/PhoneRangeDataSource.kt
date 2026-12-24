@@ -31,6 +31,7 @@ class PhoneRangeDataSource(
 
     private companion object {
         const val DEFAULT_CHUNK_SIZE = 2L * 1024L * 1024L
+        const val INITIAL_POS0_CHUNK_SIZE = 256L * 1024L
         const val FALLBACK_CHUNK_SIZE = 512L * 1024L
         const val CONNECT_TIMEOUT_MS = 5_000
         const val READ_TIMEOUT_MS = 12_000
@@ -51,6 +52,9 @@ class PhoneRangeDataSource(
     private var chunkSize = DEFAULT_CHUNK_SIZE
     private var opened = false
     private var eof = false
+    private var chunkOpenMs = 0L
+    private var chunkBytes = 0L
+    private var chunksDone = 0
 
     override fun open(dataSpec: DataSpec): Long {
         activeSpec = dataSpec
@@ -60,7 +64,10 @@ class PhoneRangeDataSource(
         remainingRequested = dataSpec.length
         totalLength = C.LENGTH_UNSET.toLong()
         chunkRemaining = C.LENGTH_UNSET.toLong()
-        chunkSize = DEFAULT_CHUNK_SIZE
+        chunkSize = if (currentPos == 0L) INITIAL_POS0_CHUNK_SIZE else DEFAULT_CHUNK_SIZE
+        chunkOpenMs = System.currentTimeMillis()
+        chunkBytes = 0L
+        chunksDone = 0
         eof = false
 
         transferInitializing(dataSpec)
@@ -99,6 +106,15 @@ class PhoneRangeDataSource(
         while (true) {
             val stream = input
             if (stream == null || chunkRemaining == 0L) {
+                if (stream != null && chunksDone < 2) {
+                    PlaybackDebugLog.add("RNG_DONE", "pos=$currentPos bytes=$chunkBytes ms=${System.currentTimeMillis() - chunkOpenMs}")
+                    chunksDone++
+                }
+                if (stream != null && chunkSize == INITIAL_POS0_CHUNK_SIZE) {
+                    chunkSize = DEFAULT_CHUNK_SIZE
+                }
+                chunkOpenMs = System.currentTimeMillis()
+                chunkBytes = 0L
                 closeChunk()
                 if (totalLength != C.LENGTH_UNSET.toLong() && currentPos >= totalLength) {
                     eof = true
@@ -124,6 +140,7 @@ class PhoneRangeDataSource(
             }
 
             val bytesRead = stream.read(buffer, offset, toRead.toInt())
+            if (bytesRead > 0) chunkBytes += bytesRead
             if (bytesRead == -1) {
                 closeChunk()
                 if (chunkRemaining == C.LENGTH_UNSET.toLong()) {
