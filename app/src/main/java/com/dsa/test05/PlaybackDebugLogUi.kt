@@ -8,13 +8,24 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.util.TypedValue
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
 object PlaybackDebugLogUi {
-    fun showDialog(activity: Activity, summary: String) {
+
+    /**
+     * v1.42: [hint] (실패 원인·조치 요약) 를 맨 위에 보여주고, [onRetry] 가 있으면 "이 영상 다시 시도" 버튼을 답니다.
+     * 기존 호출(인자 2개)도 그대로 동작하도록 기본값을 둡니다.
+     */
+    fun showDialog(
+        activity: Activity,
+        summary: String,
+        hint: String = "",
+        onRetry: (() -> Unit)? = null
+    ) {
         val version = try {
             activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: ""
         } catch (_: Exception) {
@@ -22,10 +33,10 @@ object PlaybackDebugLogUi {
         }
         val safeSummary = summary.ifBlank { "진단 정보가 없습니다" }
         val fullText = PlaybackDebugLog.dump(safeSummary, version)
-
         val pad = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP, 14f, activity.resources.displayMetrics
         ).toInt()
+
         val tv = TextView(activity).apply {
             text = fullText
             typeface = Typeface.MONOSPACE
@@ -40,8 +51,30 @@ object PlaybackDebugLogUi {
         }
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            addView(scroll)
         }
+        if (hint.isNotBlank()) {
+            val hintView = TextView(activity).apply {
+                text = hint
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(Color.parseColor("#FDE68A"))
+                setBackgroundColor(Color.parseColor("#1F2937"))
+                setPadding(pad, pad, pad, pad)
+                setLineSpacing(0f, 1.15f)
+            }
+            wrap.addView(hintView)
+        }
+        if (onRetry != null) {
+            val retryBtn = Button(activity).apply {
+                text = "↻ 이 영상 다시 시도"
+                setOnClickListener {
+                    // 다이얼로그를 닫고 재시도합니다.
+                    (this@apply.tag as? AlertDialog)?.dismiss()
+                    onRetry()
+                }
+            }
+            wrap.addView(retryBtn)
+        }
+        wrap.addView(scroll)
 
         val dialog = AlertDialog.Builder(activity)
             .setTitle("재생 진단 · 상세 로그")
@@ -54,6 +87,14 @@ object PlaybackDebugLogUi {
             }
             .setNegativeButton("닫기", null)
             .create()
+
+        // 다시 시도 버튼이 이 다이얼로그를 닫을 수 있게 연결합니다.
+        if (onRetry != null) {
+            for (i in 0 until wrap.childCount) {
+                val child = wrap.getChildAt(i)
+                if (child is Button && child.text.toString().startsWith("↻")) child.tag = dialog
+            }
+        }
 
         dialog.setOnShowListener {
             tv.setOnLongClickListener {

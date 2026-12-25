@@ -3,32 +3,42 @@
     <color name="brand_navy">#123B5C</color>
     <color name="brand_teal">#2AA5A2</color>
     <color name="brand_teal_dark">#0A5E5D</color>
-    <color name="brand_sand">#0F141A</color>
-    <color name="brand_card">#1A222C</color>
+    <color name="brand_sand">#070B10</color>
+    <color name="brand_card">#101821</color>
     <color name="brand_private">#EF9A9A</color>
     <color name="private_badge_bg">#B3261E</color>
-    <color name="fab_bg">#0E7C7B</color>
+    <color name="fab_bg">#128F8D</color>
 
-    <!-- 다크 테마 의미 색상 -->
-    <color name="page_bg">#0F141A</color>
-    <color name="surface">#1A222C</color>
-    <color name="surface_alt">#222C38</color>
-    <color name="text_primary">#F1F5F9</color>
-    <color name="text_secondary">#B8C4D2</color>
-    <color name="text_tertiary">#8E9CAB</color>
-    <color name="card_stroke">#2D3947</color>
-    <color name="chip_bg">#1F2833</color>
+    <!-- 다크 시네마틱 테마 (v1.42: 더 깊은 밤 톤 + 또렷한 대비) -->
+    <color name="page_bg">#070B10</color>
+    <color name="surface">#101821</color>
+    <color name="surface_alt">#16212D</color>
+    <color name="text_primary">#F4F7FB</color>
+    <color name="text_secondary">#A9B7C7</color>
+    <color name="text_tertiary">#78899B</color>
+    <color name="card_stroke">#22303F</color>
+    <color name="chip_bg">#14202C</color>
     <color name="chip_selected_bg">#12908F</color>
     <color name="chip_selected_text">#FFFFFF</color>
-    <color name="accent_soft">#12403F</color>
-    <color name="header_start">#0A1E30</color>
-    <color name="header_mid">#0B3B4D</color>
-    <color name="header_end">#0B5F5E</color>
-    <color name="thumb_placeholder">#16222E</color>
-    <color name="watched_bg">#1E7D5E</color>
-    <color name="swipe_watched">#237A5E</color>
-    <color name="swipe_delete">#A93226</color>
+    <color name="accent_soft">#0E3A3A</color>
+    <color name="header_start">#04080D</color>
+    <color name="header_mid">#0A2433</color>
+    <color name="header_end">#0D4B4C</color>
+    <color name="thumb_placeholder">#0E1A25</color>
+    <color name="watched_bg">#1B7A55</color>
+    <color name="swipe_watched">#1E7A58</color>
+    <color name="swipe_delete">#9E2B22</color>
     <color name="badge_dark">#CC000000</color>
     <color name="pill_dark">#2EFFFFFF</color>
     <color name="white">#FFFFFF</color>
+
+    <!-- v1.42: TV 중계 상태 배지 · 이어보기 카드 -->
+    <color name="tv_on_bg">#1E7A55</color>
+    <color name="tv_on_text">#FFFFFF</color>
+    <color name="tv_off_text">#E6FFFFFF</color>
+    <color name="resume_card_bg">#0F2C2E</color>
+    <color name="resume_card_stroke">#25605F</color>
+    <color name="status_live_bg">#2922C55E</color>
+    <color name="status_live_stroke">#8022C55E</color>
+    <color name="duration_badge_bg">#CC000000</color>
 </resources>

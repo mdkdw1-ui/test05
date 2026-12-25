@@ -67,6 +67,7 @@ class MainActivity : AppCompatActivity() {
     private var searchQuery: String = ""
     private var privateOnly: Boolean = false
     private var unwatchedOnly: Boolean = false
+    private var resumeOnly: Boolean = false
     private var viewMode: ViewMode = ViewMode.DEFAULT
 
     private var displayedVideos: List<TravelVideo> = emptyList()
@@ -95,12 +96,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fabAddVideo: ExtendedFloatingActionButton
     private lateinit var chipPrivateOnly: Chip
     private lateinit var chipUnwatchedOnly: Chip
+    private lateinit var chipResumeOnly: Chip
     private lateinit var chipGroupViewMode: ChipGroup
     private lateinit var chipViewLarge: Chip
     private lateinit var chipViewSmall: Chip
     private lateinit var chipViewList: Chip
     private lateinit var searchEdit: EditText
     private lateinit var adapter: VideoAdapter
+    private lateinit var btnTvHotspot: MaterialButton
+    private lateinit var tvStatusBox: View
+    private lateinit var tvStatusText: TextView
+    private lateinit var resumeCard: MaterialCardView
+    private lateinit var resumeTitleText: TextView
+    private lateinit var resumeMetaText: TextView
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var pendingSearch: Runnable? = null
@@ -243,6 +251,7 @@ class MainActivity : AppCompatActivity() {
         fabAddVideo = findViewById(R.id.fabAddVideo)
         chipPrivateOnly = findViewById(R.id.chipPrivateOnly)
         chipUnwatchedOnly = findViewById(R.id.chipUnwatchedOnly)
+        chipResumeOnly = findViewById(R.id.chipResumeOnly)
         chipGroupViewMode = findViewById(R.id.chipGroupViewMode)
         chipViewLarge = findViewById(R.id.chipViewLarge)
         chipViewSmall = findViewById(R.id.chipViewSmall)
@@ -251,6 +260,12 @@ class MainActivity : AppCompatActivity() {
         styleFolderChip(chipViewSmall)
         styleFolderChip(chipViewList)
         searchEdit = findViewById(R.id.searchEdit)
+        btnTvHotspot = findViewById(R.id.btnTvHotspot)
+        tvStatusBox = findViewById(R.id.tvStatusBox)
+        tvStatusText = findViewById(R.id.tvStatusText)
+        resumeCard = findViewById(R.id.resumeCard)
+        resumeTitleText = findViewById(R.id.resumeTitleText)
+        resumeMetaText = findViewById(R.id.resumeMetaText)
     }
 
     private fun setupListeners() {
@@ -263,9 +278,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnCheckUpdate).setOnClickListener {
             UpdateChecker.check(this, manual = true)
         }
-        val btnTv = findViewById<MaterialButton>(R.id.btnTvHotspot)
-        fun syncTv() { btnTv.text = if (TvHotspotProxyServer.isRunning()) (if (PhoneNetworkProvider.currentConfig().shareMyInternetHotspot) "TV ON(공유)" else "TV ON") else "TV 연결" }
-        syncTv(); btnTv.setOnClickListener { TvHotspotDialog.show(this) { syncTv() } }
+        btnTvHotspot.setOnClickListener { TvHotspotDialog.show(this) { updateTvStatusUi() } }
+        tvStatusBox.setOnClickListener { TvHotspotDialog.show(this) { updateTvStatusUi() } }
         findViewById<MaterialButton>(R.id.btnServerSettings).setOnClickListener {
             showServerSettingsDialog()
         }
@@ -307,6 +321,11 @@ class MainActivity : AppCompatActivity() {
             saveUiPrefs()
             refreshVideos()
         }
+        chipResumeOnly.setOnCheckedChangeListener { _, checked ->
+            resumeOnly = checked
+            saveUiPrefs()
+            refreshVideos()
+        }
         chipViewLarge.setOnClickListener { selectViewMode(ViewMode.LARGE) }
         chipViewSmall.setOnClickListener { selectViewMode(ViewMode.SMALL) }
         chipViewList.setOnClickListener { selectViewMode(ViewMode.LIST) }
@@ -328,6 +347,7 @@ class MainActivity : AppCompatActivity() {
     private fun restoreFilterChips() {
         chipPrivateOnly.isChecked = privateOnly
         chipUnwatchedOnly.isChecked = unwatchedOnly
+        chipResumeOnly.isChecked = resumeOnly
         syncViewModeChips()
     }
 
@@ -358,6 +378,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshLoginBadge()
         syncPlaybackProgress()
+        updateTvStatusUi()
         // 웹 재생 화면이 막 돌아오며 마지막 위치를 기록할 시간을 잠깐 준 뒤 한 번 더 맞춥니다.
         uiHandler.postDelayed({
             if (!isFinishing && !isDestroyed) syncPlaybackProgress()
@@ -395,6 +416,7 @@ class MainActivity : AppCompatActivity() {
         }
         privateOnly = prefs.getBoolean("private_only", false)
         unwatchedOnly = prefs.getBoolean("unwatched_only", false)
+        resumeOnly = prefs.getBoolean("resume_only", false)
         viewMode = ViewMode.fromStoredName(prefs.getString(ViewMode.PREF_KEY, null))
         selectedFolderId = prefs.getString("selected_folder", null)
     }
@@ -404,6 +426,7 @@ class MainActivity : AppCompatActivity() {
             .putString("sort_mode", sortMode.name)
             .putBoolean("private_only", privateOnly)
             .putBoolean("unwatched_only", unwatchedOnly)
+            .putBoolean("resume_only", resumeOnly)
             .putString(ViewMode.PREF_KEY, viewMode.storedName())
             .putString("selected_folder", selectedFolderId)
             .apply()
@@ -503,10 +526,12 @@ class MainActivity : AppCompatActivity() {
     private fun refreshVideos() {
         val privateCount = videos.count { it.isPrivate }
         val watchedCount = videos.count { it.watched }
+        val resumeCount = videos.count { it.hasResumePoint }
         statsText.text = buildString {
             append("여행 ${folders.size}개 · 동영상 ${videos.size}개")
             if (privateCount > 0) append(" · 🔒 비공개 ${privateCount}개")
             if (watchedCount > 0) append(" · ✓ 시청 ${watchedCount}개")
+            if (resumeCount > 0) append(" · ▶ 이어보기 ${resumeCount}개")
         }
 
         val folderFilterId = currentFolder()?.id
@@ -517,7 +542,8 @@ class MainActivity : AppCompatActivity() {
             searchQuery = searchQuery,
             privateOnly = privateOnly,
             unwatchedOnly = unwatchedOnly,
-            folderId = folderFilterId
+            folderId = folderFilterId,
+            resumeOnly = resumeOnly
         )
 
         // 현재 목록에 없는 선택은 정리
@@ -539,7 +565,64 @@ class MainActivity : AppCompatActivity() {
         recycler.visibility = if (isEmpty) View.GONE else View.VISIBLE
         if (isEmpty) updateEmptyState()
         refreshSelectionCount()
+        updateResumeCard()
+        updateTvStatusUi()
         maybePrefetchTopVideos()
+    }
+
+    // ---------------------------------------------------------------- v1.42 이어보기 카드 · TV 상태
+
+    /** 가장 최근에 보던 영상을 목록 위 이어보기 카드로 보여 줍니다(선택 모드·후보 없음이면 숨김). */
+    private fun updateResumeCard() {
+        val candidate = if (selectionMode) null else ResumeRules.mostRecentResume(videos, currentFolder()?.id)
+        if (candidate == null) {
+            resumeCard.visibility = View.GONE
+            return
+        }
+        val folderName = folders.firstOrNull { it.id == candidate.folderId }?.name
+        resumeCard.visibility = View.VISIBLE
+        resumeTitleText.text = ResumeRules.cardHeadline(candidate)
+        resumeMetaText.text = ResumeRules.cardDetail(
+            candidate,
+            if (selectedFolderId == VideoQuery.ALL_FOLDERS) folderName else null
+        )
+        resumeCard.setOnClickListener { openVideo(candidate) }
+    }
+
+    private fun currentTvStatus(): TvStatusSnapshot {
+        val running = TvHotspotProxyServer.isRunning()
+        val cfg = PhoneNetworkProvider.currentConfig()
+        val urls = if (running) TvHotspotProxyServer.detectLanUrls() else emptyList()
+        return TvStatusSnapshot(
+            running = running,
+            port = TvHotspotProxyServer.currentPort(),
+            lanUrls = urls,
+            dlnaRunning = TvDlnaServer.isRunning(),
+            dlnaError = TvDlnaServer.lastError,
+            activeClients = TvHotspotProxyServer.activeCount(),
+            servedMb = TvHotspotProxyServer.servedMegabytes(),
+            currentTitle = TvHotspotProxyServer.currentVideoTitle(),
+            lastError = TvHotspotProxyServer.lastErrorMessage(),
+            shareMode = cfg.shareMyInternetHotspot,
+            preferProgressive = cfg.preferProgressiveForTv
+        )
+    }
+
+    /** 헤더의 TV 버튼 배지와 실시간 상태 줄을 갱신합니다(중계 중일 때만 상태 줄 표시). */
+    private fun updateTvStatusUi() {
+        val s = currentTvStatus()
+        btnTvHotspot.text = TvStatusRules.badgeLabel(s.running, s.shareMode)
+        if (s.running) {
+            btnTvHotspot.setBackgroundColor(ContextCompat.getColor(this, R.color.tv_on_bg))
+            btnTvHotspot.setTextColor(ContextCompat.getColor(this, R.color.tv_on_text))
+            btnTvHotspot.cornerRadius = dp(12)
+            tvStatusBox.visibility = View.VISIBLE
+            tvStatusText.text = TvStatusRules.headerLine(s)
+        } else {
+            btnTvHotspot.setBackgroundColor(Color.TRANSPARENT)
+            btnTvHotspot.setTextColor(ContextCompat.getColor(this, R.color.tv_off_text))
+            tvStatusBox.visibility = View.GONE
+        }
     }
 
     /**
@@ -607,7 +690,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateEmptyState() {
         val folder = currentFolder()
         val hasAnyInScope = videos.any { folder == null || it.folderId == folder.id }
-        val filtering = searchQuery.isNotBlank() || privateOnly || unwatchedOnly
+        val filtering = searchQuery.isNotBlank() || privateOnly || unwatchedOnly || resumeOnly
         when {
             folders.isEmpty() -> {
                 emptyTitle.text = "여행 폴더를 먼저 만들어 보세요"
@@ -641,8 +724,10 @@ class MainActivity : AppCompatActivity() {
         searchQuery = ""
         privateOnly = false
         unwatchedOnly = false
+        resumeOnly = false
         chipPrivateOnly.isChecked = false
         chipUnwatchedOnly.isChecked = false
+        chipResumeOnly.isChecked = false
         saveUiPrefs()
         refreshVideos()
     }
@@ -654,6 +739,7 @@ class MainActivity : AppCompatActivity() {
             SortMode.TITLE_ASC -> "제목순"
             SortMode.RECORDED_DESC -> "촬영일↓"
             SortMode.RECORDED_ASC -> "촬영일↑"
+            SortMode.RECENT_WATCHED -> "시청순"
         }
     }
 
@@ -664,7 +750,8 @@ class MainActivity : AppCompatActivity() {
             SortMode.DATE_ASC to "오래된 추가순",
             SortMode.TITLE_ASC to "제목 가나다순",
             SortMode.RECORDED_DESC to "촬영일 최신순",
-            SortMode.RECORDED_ASC to "촬영일 오래된순"
+            SortMode.RECORDED_ASC to "촬영일 오래된순",
+            SortMode.RECENT_WATCHED to "최근 시청순"
         )
         labels.forEachIndexed { index, pair ->
             val item = popup.menu.add(0, index, index, pair.second)
@@ -713,6 +800,7 @@ class MainActivity : AppCompatActivity() {
             viewMode = viewMode
         )
         refreshSelectionCount()
+        updateResumeCard()
     }
 
     private fun toggleSelection(video: TravelVideo) {
@@ -1929,19 +2017,71 @@ class MainActivity : AppCompatActivity() {
     private fun showBackupMenu() {
         val date = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
         AlertDialog.Builder(this)
-            .setTitle("백업 · 가져오기")
+            .setTitle("백업 · 캐시 관리")
             .setItems(
                 arrayOf(
                     "백업 내보내기 (JSON 파일로 저장)",
-                    "백업 가져오기 (JSON 파일 불러오기)"
+                    "백업 가져오기 (JSON 파일 불러오기)",
+                    "🧹 캐시 · 저장공간 정리"
                 )
             ) { _, which ->
-                if (which == 0) {
-                    exportLauncher.launch("travel-videos-backup-$date.json")
-                } else {
-                    importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                when (which) {
+                    0 -> exportLauncher.launch("travel-videos-backup-$date.json")
+                    1 -> importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    else -> showStorageDialog()
                 }
             }
+            .show()
+    }
+
+    /** v1.42: 썸네일·메모리·재생기록·진단 로그 캐시를 보여 주고 골라서 비웁니다. */
+    private fun showStorageDialog() {
+        val (thumbFiles, thumbBytes) = ThumbnailLoader.diskStats(this)
+        val progress = PlaybackStore.snapshot(this)
+        val stats = CacheStats(
+            thumbDiskFiles = thumbFiles,
+            thumbDiskBytes = thumbBytes,
+            memoryThumbEntries = ThumbnailLoader.memoryEntryCount(),
+            memoryThumbKb = ThumbnailLoader.memoryUsageKb(),
+            prefetchEntries = StreamPrefetchCache.size(),
+            progressEntries = progress.size,
+            debugLogEntries = PlaybackDebugLog.snapshot().size
+        )
+        val orphans = CacheCleanupRules.orphanProgressIds(progress.keys, videos.map { it.videoId })
+        val message = CacheCleanupRules.summaryLines(stats).joinToString("\n") +
+            if (orphans.isNotEmpty()) "\n\n· 목록에 없는 재생기록: ${orphans.size}개" else ""
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        items.add(
+            "🧹 썸네일 캐시 비우기 (파일 ${thumbFiles}개 · ${CacheCleanupRules.formatBytes(thumbBytes)})" to {
+                val removed = ThumbnailLoader.clearDiskCache(this)
+                toast("썸네일 캐시 ${removed}개를 비웠습니다")
+                refreshVideos()
+            }
+        )
+        items.add(
+            "⚡ 메모리 캐시 · 진단 로그 비우기" to {
+                ThumbnailLoader.clearMemoryCache()
+                StreamPrefetchCache.clear()
+                PlaybackDebugLog.clear()
+                toast("메모리 캐시와 진단 로그를 비웠습니다")
+                refreshVideos()
+            }
+        )
+        if (orphans.isNotEmpty()) {
+            items.add(
+                "↺ 목록에 없는 재생기록 ${orphans.size}개 지우기" to {
+                    val removed = PlaybackStore.remove(this, orphans)
+                    syncPlaybackProgress()
+                    toast("재생기록 ${removed}개를 정리했습니다")
+                    refreshVideos()
+                }
+            )
+        }
+        AlertDialog.Builder(this)
+            .setTitle("캐시 · 저장공간")
+            .setMessage(message)
+            .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
+            .setNegativeButton("닫기", null)
             .show()
     }
 
@@ -2043,6 +2183,12 @@ class MainActivity : AppCompatActivity() {
             } else {
                 holder.resumeBadge.visibility = View.GONE
             }
+            if (video.durationMs > 0L) {
+                holder.durationBadge.visibility = View.VISIBLE
+                holder.durationBadge.text = formatDuration(video.durationMs)
+            } else {
+                holder.durationBadge.visibility = View.GONE
+            }
             val percent = progressPercent(video)
             if (percent != null) {
                 holder.watchProgress.visibility = View.VISIBLE
@@ -2070,6 +2216,12 @@ class MainActivity : AppCompatActivity() {
             holder.privateBadge.visibility = if (video.isPrivate) View.VISIBLE else View.GONE
             holder.watchedBadge.visibility = if (video.watched) View.VISIBLE else View.GONE
             holder.resumeBadge.visibility = if (video.hasResumePoint) View.VISIBLE else View.GONE
+            if (video.durationMs > 0L) {
+                holder.durationBadge.visibility = View.VISIBLE
+                holder.durationBadge.text = formatDuration(video.durationMs)
+            } else {
+                holder.durationBadge.visibility = View.GONE
+            }
 
             val percent = progressPercent(video)
             if (percent != null) {
@@ -2119,6 +2271,7 @@ class MainActivity : AppCompatActivity() {
             val privateBadge: TextView = view.findViewById(R.id.privateBadge)
             val watchedBadge: TextView = view.findViewById(R.id.watchedBadge)
             val resumeBadge: TextView = view.findViewById(R.id.resumeBadge)
+            val durationBadge: TextView = view.findViewById(R.id.durationBadge)
             val selectionCheck: CheckBox = view.findViewById(R.id.selectionCheck)
             val watchProgress: LinearProgressIndicator = view.findViewById(R.id.watchProgress)
         }
@@ -2130,6 +2283,7 @@ class MainActivity : AppCompatActivity() {
             val privateBadge: TextView = view.findViewById(R.id.privateBadge)
             val watchedBadge: TextView = view.findViewById(R.id.watchedBadge)
             val resumeBadge: TextView = view.findViewById(R.id.resumeBadge)
+            val durationBadge: TextView = view.findViewById(R.id.durationBadge)
             val selectionCheck: CheckBox = view.findViewById(R.id.selectionCheck)
             val watchProgress: LinearProgressIndicator = view.findViewById(R.id.watchProgress)
         }

@@ -5,7 +5,7 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
 
-enum class SortMode { DATE_DESC, DATE_ASC, TITLE_ASC, RECORDED_DESC, RECORDED_ASC }
+enum class SortMode { DATE_DESC, DATE_ASC, TITLE_ASC, RECORDED_DESC, RECORDED_ASC, RECENT_WATCHED }
 
 /** 영상 목록 보기 모드: 큰 카드 / 작은 가로 카드 / 명단만. */
 enum class ViewMode(val usesThumbnail: Boolean, val label: String) {

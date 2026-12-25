@@ -155,7 +155,8 @@ object VideoQuery {
         searchQuery: String = "",
         privateOnly: Boolean = false,
         unwatchedOnly: Boolean = false,
-        folderId: String? = null
+        folderId: String? = null,
+        resumeOnly: Boolean = false
     ): List<TravelVideo> {
         val folderNames = folders.associate { it.id to it.name.lowercase(Locale.ROOT) }
         val tokens = searchQuery.trim().lowercase(Locale.ROOT)
@@ -171,6 +172,9 @@ object VideoQuery {
         }
         if (unwatchedOnly) {
             seq = seq.filter { !it.watched }
+        }
+        if (resumeOnly) {
+            seq = seq.filter { it.hasResumePoint }
         }
         if (tokens.isNotEmpty()) {
             seq = seq.filter { video ->
@@ -204,6 +208,13 @@ object VideoQuery {
             )
             SortMode.RECORDED_DESC -> list.sortedWith(recordedComparator(descending = true))
             SortMode.RECORDED_ASC -> list.sortedWith(recordedComparator(descending = false))
+            // v1.42: 최근에 본 순서(이어보기 가능한 영상이 시청 완료된 영상보다 먼저).
+            SortMode.RECENT_WATCHED -> list.sortedWith(
+                compareByDescending<TravelVideo> { it.lastWatchedAt }
+                    .thenByDescending { it.hasResumePoint }
+                    .thenByDescending { it.createdAt }
+                    .thenBy { it.title.lowercase(Locale.ROOT) }
+            )
         }
     }
 

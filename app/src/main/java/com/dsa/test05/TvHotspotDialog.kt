@@ -40,46 +40,67 @@ object TvHotspotDialog {
         val hint = TextView(activity).apply { textSize = 12f; setTextColor(Color.parseColor("#6B7280")); setPadding(0, dp(activity, 2), 0, dp(activity, 8)) }
         val box = TextView(activity).apply {
             typeface = Typeface.MONOSPACE; setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(Color.parseColor("#E5E7EB")); setBackgroundColor(Color.parseColor("#111827"))
+            setTextColor(Color.parseColor("#E5E7EB")); setBackgroundResource(R.drawable.bg_dialog_status)
             val bp = dp(activity, 12); setPadding(bp, bp, bp, bp); setTextIsSelectable(true)
+            setLineSpacing(0f, 1.1f)
         }
+        // v1.42: 경고(DLNA 꺼짐·최근 오류)를 눈에 띄게 보여 주는 한 줄
+        val warn = TextView(activity).apply { textSize = 12f; setTextColor(Color.parseColor("#FCD34D")); setPadding(0, dp(activity, 6), 0, 0) }
         val guide = TextView(activity).apply { textSize = 13f; setPadding(0, dp(activity, 10), 0, 0); setLineSpacing(0f, 1.25f) }
         val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(activity, 8), 0, 0) }
         val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(activity, 4), 0, 0) }
+        val row3 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(activity, 4), 0, 0) }
         val btnCopy = Button(activity).apply { text = "TV 주소 복사" }
         val btnBat = Button(activity).apply { text = "배터리 제외" }
         val btnCopyM3u = Button(activity).apply { text = "M3U 주소 복사" }
+        val btnCopyStatus = Button(activity).apply { text = "상태 복사" }
+        val btnDlnaRestart = Button(activity).apply { text = "DLNA 다시 시작" }
         val btnSys = Button(activity).apply { text = "폰 기본 핫스팟 설정 (보조)" }
         row.addView(btnCopy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(btnBat, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         row2.addView(btnCopyM3u, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row2.addView(btnCopyStatus, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row3.addView(btnDlnaRestart, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        fun snapshot(): TvStatusSnapshot {
+            val running = TvHotspotProxyServer.isRunning()
+            return TvStatusSnapshot(
+                running = running,
+                port = TvHotspotProxyServer.currentPort(),
+                lanUrls = if (running) TvHotspotProxyServer.detectLanUrls() else emptyList(),
+                dlnaRunning = TvDlnaServer.isRunning(),
+                dlnaError = TvDlnaServer.lastError,
+                activeClients = TvHotspotProxyServer.activeCount(),
+                servedMb = TvHotspotProxyServer.servedMegabytes(),
+                currentTitle = TvHotspotProxyServer.currentVideoTitle(),
+                lastError = TvHotspotProxyServer.lastErrorMessage(),
+                shareMode = swMi.isChecked,
+                preferProgressive = swProg.isChecked
+            )
+        }
 
         fun isBatOff() = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || (activity.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(activity.packageName)
         fun refresh() {
             val mi = swMi.isChecked
             hint.text = if (mi) "ON: MyInternet 핫스팟 공유(충돌 방지·권한 불필요)" else "OFF: 앱이 임시 핫스팟을 자동 켜고 이름·비번 표시"
+            val s = snapshot()
             val url = TvHotspotProxyServer.detectLanUrls().first()
             val m3u = "${url}playlist.m3u"
-            val mb = String.format(Locale.US, "%.1f", TvHotspotProxyServer.servedMegabytes())
-            val dlna = if (TvDlnaServer.isRunning()) "켜짐 (TV 미디어 앱에 '여행 동영상 TV' 표시)"
-                else if (TvDlnaServer.lastError.isNotBlank()) "꺼짐 (${TvDlnaServer.lastError})" else "꺼짐"
             box.text = buildString {
-                appendLine("서버: ${if (TvHotspotProxyServer.isRunning()) "실행 중 (0.0.0.0:${TvHotspotProxyServer.currentPort()})" else "꺼짐"}")
-                appendLine("경로: ${PhoneNetworkProvider.routeLabel()}")
-                if (mi) appendLine("모드: MyInternet 공유")
-                else {
+                TvStatusRules.dialogLines(s, PhoneNetworkProvider.routeLabel()).forEach { appendLine(it) }
+                if (!mi) {
                     appendLine("자동 핫스팟: ${LocalHotspotController.statusText}")
                     if (LocalHotspotController.ssid.isNotBlank()) appendLine("Wi-Fi 이름: ${LocalHotspotController.ssid}")
                     if (LocalHotspotController.passphrase.isNotBlank()) appendLine("비밀번호: ${LocalHotspotController.passphrase}")
                 }
-                appendLine("TV 주소: $url")
-                appendLine("M3U 주소: $m3u")
-                appendLine("DLNA/UPnP: $dlna")
-                appendLine("연결: ${TvHotspotProxyServer.activeCount()} · 전송: ${mb}MB · 배터리: ${if (isBatOff()) "제외됨" else "제한 가능"}")
-                append("현재 영상: ${TvHotspotProxyServer.currentVideoTitle().ifBlank { "없음" }}")
+                append("배터리: ${if (isBatOff()) "제외됨" else "제한 가능"}")
                 if (!mi && LocalHotspotController.lastError.isNotBlank()) append("\n안내: ${LocalHotspotController.lastError}")
-                if (TvHotspotProxyServer.lastErrorMessage().isNotBlank()) append("\n오류: ${TvHotspotProxyServer.lastErrorMessage()}")
             }
+            val warnings = TvStatusRules.warnings(s) + listOfNotNull(
+                (!mi && LocalHotspotController.lastError.isNotBlank()).let { if (it) LocalHotspotController.lastError else null }
+            )
+            warn.text = warnings.joinToString("\n") { "⚠ $it" }
+            warn.visibility = if (warnings.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
             val ssid = if (mi) "MyInternet 핫스팟 이름" else LocalHotspotController.ssid.ifBlank { "위 Wi-Fi 이름(핫스팟 켜진 뒤 표시)" }
             guide.text = buildString {
                 appendLine("TV에서 할 일 (순서대로)")
@@ -91,6 +112,8 @@ object TvHotspotDialog {
                 append("6. 브라우저 폴백: TV 브라우저 주소창에 $url 입력")
             }
             btnBat.text = if (isBatOff()) "배터리 제외됨" else "배터리 제외"
+            btnDlnaRestart.isEnabled = s.running
+            btnDlnaRestart.alpha = if (s.running) 1f else 0.4f
         }
 
         val l: () -> Unit = { refresh() }
@@ -106,6 +129,23 @@ object TvHotspotDialog {
             (activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("M3U 주소", m3u))
             Toast.makeText(activity, "복사됨: $m3u", Toast.LENGTH_SHORT).show()
         }
+        btnCopyStatus.setOnClickListener {
+            val text = TvStatusRules.copyText(snapshot(), PhoneNetworkProvider.routeLabel())
+            (activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("TV 중계 상태", text))
+            Toast.makeText(activity, "TV 중계 상태를 복사했습니다", Toast.LENGTH_SHORT).show()
+        }
+        btnDlnaRestart.setOnClickListener {
+            if (TvHotspotProxyServer.isRunning()) {
+                TvDlnaServer.stop()
+                TvDlnaServer.start(activity.applicationContext, TvHotspotProxyServer.currentPort())
+                Toast.makeText(
+                    activity,
+                    if (TvDlnaServer.isRunning()) "DLNA를 다시 시작했습니다" else "DLNA 시작 실패: ${TvDlnaServer.lastError.ifBlank { "알 수 없음" }}",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refresh()
+            }
+        }
         btnBat.setOnClickListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 try { activity.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply { data = Uri.parse("package:${activity.packageName}") }) }
@@ -118,7 +158,7 @@ object TvHotspotDialog {
             }
         }
 
-        root.addView(swOn); root.addView(swMi); root.addView(swProg); root.addView(hint); root.addView(box); root.addView(guide); root.addView(row); root.addView(row2); root.addView(btnSys)
+        root.addView(swOn); root.addView(swMi); root.addView(swProg); root.addView(hint); root.addView(box); root.addView(warn); root.addView(guide); root.addView(row); root.addView(row2); root.addView(row3); root.addView(btnSys)
         refresh()
         val handler = Handler(Looper.getMainLooper())
         lateinit var ticker: Runnable

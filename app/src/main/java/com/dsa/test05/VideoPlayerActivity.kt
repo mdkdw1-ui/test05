@@ -95,8 +95,14 @@ class VideoPlayerActivity : AppCompatActivity() {
     private lateinit var timeTotal: TextView
     private lateinit var loadingOverlay: View
     private lateinit var loadingText: TextView
+    private lateinit var loadingSubText: TextView
     private lateinit var noticeOverlay: View
+    private lateinit var noticeTitle: TextView
     private lateinit var noticeText: TextView
+    private lateinit var noticeHint: TextView
+    private lateinit var btnNoticeRetry: TextView
+    private lateinit var btnNoticeWeb: TextView
+    private lateinit var btnNoticeDiag: TextView
 
     private var player: ExoPlayer? = null
     private var extractWebView: WebView? = null
@@ -215,8 +221,14 @@ class VideoPlayerActivity : AppCompatActivity() {
         timeTotal = findViewById(R.id.timeTotal)
         loadingOverlay = findViewById(R.id.loadingOverlay)
         loadingText = findViewById(R.id.loadingText)
+        loadingSubText = findViewById(R.id.loadingSubText)
         noticeOverlay = findViewById(R.id.noticeOverlay)
+        noticeTitle = findViewById(R.id.noticeTitle)
         noticeText = findViewById(R.id.noticeText)
+        noticeHint = findViewById(R.id.noticeHint)
+        btnNoticeRetry = findViewById(R.id.btnNoticeRetry)
+        btnNoticeWeb = findViewById(R.id.btnNoticeWeb)
+        btnNoticeDiag = findViewById(R.id.btnNoticeDiag)
 
         readIntent()
         setupPlayer()
@@ -278,6 +290,13 @@ class VideoPlayerActivity : AppCompatActivity() {
             showDiagnosticsDialog()
             true
         }
+        // v1.42: 실패 안내 오버레이에서 바로 다시 시도 / 웹으로 보기 / 진단
+        btnNoticeRetry.setOnClickListener { retryCurrentVideo() }
+        btnNoticeWeb.setOnClickListener {
+            policy.onManualWebOpened()
+            openWebInternal()
+        }
+        btnNoticeDiag.setOnClickListener { showDiagnosticsDialog() }
 
         seekBar.max = 1000
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -589,7 +608,20 @@ class VideoPlayerActivity : AppCompatActivity() {
         override fun run() {
             if (destroyed) return
             updateSeekUi()
+            updateLoadingElapsed()
             handler.postDelayed(this, UI_TICK_MS)
+        }
+    }
+
+    /** 로딩 오버레이가 오래 떠 있으면 경과 시간을 보여 줍니다(멈춘 것처럼 보이지 않게). */
+    private fun updateLoadingElapsed() {
+        if (loadingOverlay.visibility != View.VISIBLE) return
+        if (loadStartedAtMs <= 0L) return
+        val sec = ((SystemClock.elapsedRealtime() - loadStartedAtMs) / 1000L).coerceAtLeast(0L)
+        loadingSubText.text = if (sec >= 3L) {
+            "… ${sec}초 경과 · 폰 직접 인증 → 서버 → 웹 순서로 시도 중"
+        } else {
+            "폰 직접 인증 → 서버 → 웹 순서로 시도 중"
         }
     }
 
@@ -1756,8 +1788,41 @@ class VideoPlayerActivity : AppCompatActivity() {
 
     private fun showDiagnosticsDialog() {
         syncCaptureDiagnostics()
+        val guide = PlaybackFailureGuide.explainDiagnostics(diagnostics, policy.autoFallbackCount > 0)
         val log = diagnostics.toShortLog().ifBlank { "진단 정보가 없습니다" }
-        PlaybackDebugLogUi.showDialog(this, log)
+        PlaybackDebugLogUi.showDialog(
+            this,
+            log,
+            hint = if (guide.isHealthy) "" else guide.hintLine(),
+            onRetry = { retryCurrentVideo() }
+        )
+    }
+
+    /**
+     * v1.42: 사용자가 실패 안내에서 "다시 시도"를 누른 경우.
+     * 실패 직후의 캐시·상태를 초기화하고 폴백 정책을 첫 시도와 같은 조건으로 되돌려 현재 영상을 다시 준비합니다.
+     */
+    private fun retryCurrentVideo() {
+        if (destroyed || isFinishing) return
+        fallbackInProgress = false
+        noticeOverlay.visibility = View.GONE
+        policy.onManualRetry()
+        StreamPrefetchCache.invalidate(currentVideoId)
+        PlaybackDebugLog.add("RETRY", "manual id=$currentVideoId")
+        toast("다시 시도합니다")
+        loadCurrentVideo()
+    }
+
+    private fun showNotice(title: String, message: String, hint: String, showButtons: Boolean) {
+        noticeTitle.text = title
+        noticeText.text = message
+        noticeHint.text = hint
+        noticeHint.visibility = if (hint.isBlank()) View.GONE else View.VISIBLE
+        val btnVisibility = if (showButtons) View.VISIBLE else View.GONE
+        btnNoticeRetry.visibility = btnVisibility
+        btnNoticeWeb.visibility = btnVisibility
+        btnNoticeDiag.visibility = btnVisibility
+        noticeOverlay.visibility = View.VISIBLE
     }
 
     private fun applySelection(
@@ -2212,11 +2277,16 @@ class VideoPlayerActivity : AppCompatActivity() {
         ) {
             diagnostics = diagnostics.copy(status = trigger.name)
         }
+        val guide = PlaybackFailureGuide.explainDiagnostics(diagnostics, autoFallbackUsed = false)
         if (!policy.onTrigger(trigger)) {
-            // 자동 폴백을 이미 쓴 경우: 막힌 화면 대신 안내만 남기고 수동 전환을 유도합니다.
+            // 자동 폴백을 이미 쓴 경우: 막힌 화면 대신 원인·조치와 다시 시도/웹으로 보기/진단 버튼을 보여 줍니다.
             loadingOverlay.visibility = View.GONE
-            noticeText.text = "재생할 수 없습니다. 위의 '웹으로 보기'를 눌러 주세요"
-            noticeOverlay.visibility = View.VISIBLE
+            showNotice(
+                title = guide.title.ifBlank { "재생할 수 없어요" },
+                message = policy.messageFor(trigger),
+                hint = guide.hintLine(),
+                showButtons = true
+            )
             return
         }
         fallbackInProgress = true
@@ -2228,8 +2298,12 @@ class VideoPlayerActivity : AppCompatActivity() {
         }
         loadingOverlay.visibility = View.GONE
         hideControls()
-        noticeText.text = policy.messageFor(trigger)
-        noticeOverlay.visibility = View.VISIBLE
+        showNotice(
+            title = "웹 재생으로 전환 중…",
+            message = policy.messageFor(trigger),
+            hint = guide.action,
+            showButtons = false
+        )
         toast("인앱 유튜브 웹 전환 · ${diagnostics.status.ifBlank { trigger.name }}")
         handler.postDelayed({
             if (!destroyed) openWebInternal()

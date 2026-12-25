@@ -81,6 +81,23 @@ object PlaybackStore {
         prefs.edit().putString(KEY_MAP, map.toString()).apply()
     }
 
+    /** v1.42: 지정한 videoId 들의 재생 기록을 한 번에 지우고 지운 개수를 돌려줍니다. */
+    @Synchronized
+    fun remove(context: Context, videoIds: Collection<String>): Int {
+        if (videoIds.isEmpty()) return 0
+        val prefs = prefs(context)
+        val map = readMap(prefs)
+        var removed = 0
+        for (id in videoIds) {
+            if (map.has(id)) {
+                map.remove(id)
+                removed++
+            }
+        }
+        if (removed > 0) prefs.edit().putString(KEY_MAP, map.toString()).apply()
+        return removed
+    }
+
     @Synchronized
     fun clear(context: Context, videoId: String) {
         if (videoId.isBlank()) return

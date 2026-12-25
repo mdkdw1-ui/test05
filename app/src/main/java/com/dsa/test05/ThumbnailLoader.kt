@@ -249,6 +249,52 @@ object ThumbnailLoader {
         bitmapCache.evictAll()
     }
 
+    // ---------------------------------------------------------------- v1.42 저장공간·캐시 정리
+
+    /** 디스크 썸네일 캐시: (파일 개수, 전체 바이트). */
+    fun diskStats(context: Context): Pair<Int, Long> {
+        val dir = File(context.applicationContext.filesDir, DIR_NAME)
+        val files = dir.listFiles() ?: return 0 to 0L
+        var count = 0
+        var bytes = 0L
+        for (f in files) {
+            if (f.isFile && f.name.endsWith(".jpg", ignoreCase = true)) {
+                count++
+                bytes += f.length()
+            }
+        }
+        return count to bytes
+    }
+
+    /** 디스크 썸네일 캐시 파일과 메모리 캐시를 모두 비우고 지운 파일 수를 돌려줍니다. */
+    fun clearDiskCache(context: Context): Int {
+        val dir = File(context.applicationContext.filesDir, DIR_NAME)
+        val files = dir.listFiles() ?: run {
+            bitmapCache.evictAll()
+            return 0
+        }
+        var removed = 0
+        for (f in files) {
+            if (f.isFile && f.delete()) removed++
+        }
+        bitmapCache.evictAll()
+        return removed
+    }
+
+    /** 메모리 썸네일 캐시에 들어 있는 개수(정리 화면 표시용). */
+    fun memoryEntryCount(): Int = try {
+        bitmapCache.snapshot().size
+    } catch (_: Exception) {
+        0
+    }
+
+    /** 메모리 썸네일 캐시 사용량(KB, 정리 화면 표시용). */
+    fun memoryUsageKb(): Long = try {
+        bitmapCache.size().toLong()
+    } catch (_: Exception) {
+        0L
+    }
+
     private fun thumbDir(context: Context): File =
         File(context.filesDir, DIR_NAME).apply { mkdirs() }
 

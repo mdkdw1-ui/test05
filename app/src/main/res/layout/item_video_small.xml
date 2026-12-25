@@ -3,12 +3,12 @@
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginBottom="8dp"
+    android:layout_marginBottom="9dp"
     android:clipToOutline="true"
     android:foreground="?attr/selectableItemBackground"
     app:cardBackgroundColor="@color/surface"
-    app:cardCornerRadius="16dp"
-    app:cardElevation="2dp"
+    app:cardCornerRadius="18dp"
+    app:cardElevation="1dp"
     app:strokeColor="@color/card_stroke"
     app:strokeWidth="1dp">
 
@@ -20,8 +20,8 @@
         android:padding="8dp">
 
         <FrameLayout
-            android:layout_width="112dp"
-            android:layout_height="63dp">
+            android:layout_width="116dp"
+            android:layout_height="65dp">
 
             <ImageView
                 android:id="@+id/thumbImage"
@@ -86,6 +86,23 @@
                 android:textStyle="bold"
                 android:visibility="gone" />
 
+            <!-- v1.42: 길이 배지 -->
+            <TextView
+                android:id="@+id/durationBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|end"
+                android:layout_margin="4dp"
+                android:background="@drawable/bg_badge_duration"
+                android:fontFamily="monospace"
+                android:paddingHorizontal="5dp"
+                android:paddingVertical="2dp"
+                android:text="00:00"
+                android:textColor="@color/white"
+                android:textSize="9sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
             <com.google.android.material.progressindicator.LinearProgressIndicator
                 android:id="@+id/watchProgress"
                 android:layout_width="match_parent"
@@ -102,7 +119,7 @@
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="10dp"
+            android:layout_marginStart="11dp"
             android:layout_weight="1"
             android:orientation="vertical">
 

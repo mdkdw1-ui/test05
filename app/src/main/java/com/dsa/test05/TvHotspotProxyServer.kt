@@ -254,7 +254,8 @@ object TvHotspotProxyServer {
                 val arr = JSONArray(); catalog.take(100).forEach { arr.put(JSONObject().put("id", it.videoId).put("title", it.title)) }
                 val j = JSONObject().put("currentId", curId).put("currentTitle", curTitle).put("route", PhoneNetworkProvider.routeLabel())
                     .put("active", active.get()).put("videos", arr).put("m3u", TvMediaRules.playlistUrl(baseUrl))
-                    .put("dlna", TvDlnaServer.isRunning()).toString()
+                    .put("dlna", TvDlnaServer.isRunning()).put("dlnaError", TvDlnaServer.lastError)
+                    .put("port", port).put("lastError", lastErr).toString()
                 send(out, 200, "OK", "application/json; charset=utf-8", j, head)
             }
             else -> send(out, 404, "Not Found", "text/plain", "Not Found", head)

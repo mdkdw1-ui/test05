@@ -34,6 +34,15 @@ class PlayerFallbackPolicy(private val maxAutoFallbacks: Int = 1) {
         webOpened = true
     }
 
+    /**
+     * v1.42: 사용자가 '다시 시도'를 직접 누른 경우. 첫 시도와 같은 조건으로 자동 폴백 1회를 다시 엽니다.
+     * (사용자가 누른 경우에만 호출하며, 자동 루프는 여전히 최대 1회입니다.)
+     */
+    fun onManualRetry() {
+        autoFallbacksUsed = 0
+        webOpened = false
+    }
+
     val autoFallbackCount: Int get() = autoFallbacksUsed
     val webOpenedAlready: Boolean get() = webOpened
     val canAutoFallback: Boolean get() = !webOpened && autoFallbacksUsed < maxAutoFallbacks
