@@ -446,7 +446,10 @@ class VideoPlayerActivity : AppCompatActivity() {
 
             override fun onPlayerError(error: PlaybackException) {
                 if (destroyed) return
-                val code = CapturedStreamRules.sanitizeToken(error.errorCodeName.orEmpty()).ifBlank { "PLAYER_ERROR" }
+                val code = CapturedStreamRules.sanitizeToken(
+                    error.errorCodeName.orEmpty(),
+                    CapturedStreamRules.MAX_ERROR_TOKEN_LEN
+                ).ifBlank { "PLAYER_ERROR" }
                 val sel = currentSelection
                 var httpCode = 0
                 var failTrack = "unknown"
@@ -1083,7 +1086,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                 val safeDetail = CapturedStreamRules.sanitizeToken(
                     if (outcome.client.isNotBlank() && outcome.detail.isNotBlank()) "${outcome.client}:${outcome.detail}"
                     else outcome.detail.ifBlank { outcome.client },
-                    24
+                    CapturedStreamRules.MAX_ERROR_TOKEN_LEN
                 )
                 lastPhoneErrorDetail = safeDetail
                 PlaybackDebugLog.add("PHONE_FAIL", "id=$currentVideoId diag=$diag detail=$safeDetail ${EjsWebViewCipherDecipher.lastMetaSummary()}")
@@ -1320,7 +1323,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                 diagnostics = diagnostics.copy(
                     stage = "0",
                     status = outcome.status,
-                    error = CapturedStreamRules.sanitizeToken(outcome.serverError, 24)
+                    error = CapturedStreamRules.sanitizeToken(outcome.serverError, CapturedStreamRules.MAX_ERROR_TOKEN_LEN)
                 )
                 if (qualitySwitch) {
                     // 재생 중이던 화면은 그대로 두고 안내만 합니다.

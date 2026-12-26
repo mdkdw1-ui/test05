@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="updates" path="updates/" />
+    <!-- v1.44: 진단 로그 .txt 공유용 (cacheDir/debug_logs/) -->
+    <cache-path name="debug_logs" path="debug_logs/" />
 </paths>

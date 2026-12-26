@@ -170,7 +170,7 @@ object PlaybackFailureGuide {
         }
         return Guide(
             title = "재생을 준비하지 못했어요",
-            cause = "원인 토큰: ${(er.ifBlank { st }).ifBlank { "없음" }.take(40)}",
+            cause = "원인 토큰: ${(er.ifBlank { st }).ifBlank { "없음" }.take(120)}",
             action = "다시 시도를 누르거나 웹으로 보기를 눌러 주세요.",
             canRetry = true
         )

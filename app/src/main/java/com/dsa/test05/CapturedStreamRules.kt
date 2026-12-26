@@ -103,7 +103,9 @@ data class PlaybackDiagnostics(
         val safeId = CapturedStreamRules.sanitizeVideoId(id)
         val safeStage = CapturedStreamRules.sanitizeToken(stage)
         val safeStatus = CapturedStreamRules.sanitizeToken(status)
-        val safeError = CapturedStreamRules.sanitizeToken(error)
+        // v1.44: error= 는 32자에서 잘리면 ERROR_CODE_IO_BAD_HTTP_STATUS_403 같은 토큰이
+        // ERROR_CODE_IO_BAD_HTTP_STATUS_40 처럼 잘려 원인을 잃습니다. 160자까지 보존합니다.
+        val safeError = CapturedStreamRules.sanitizeToken(error, CapturedStreamRules.MAX_ERROR_TOKEN_LEN)
         val safeHost = CapturedStreamRules.normalizeHostToken(pageUrlHost)
         val safePlay = CapturedStreamRules.normalizePlayState(videoPlayState)
         val safeAttempt = extractAttempt.coerceIn(0, 2)
@@ -148,6 +150,9 @@ object CapturedStreamRules {
     const val STATUS_TIMEOUT_BELOW_TARGET = "TIMEOUT_BELOW_TARGET"
     const val STATUS_SABR_ONLY = "SABR_ONLY"
     const val STATUS_NO_CAPTURE = "NO_CAPTURE"
+
+    /** v1.44: error= 진단 토큰 최대 길이(기존 32자 잘림 방지, 120자 이상 보존). */
+    const val MAX_ERROR_TOKEN_LEN = 160
 
     /** 기본 Stage 2 타임아웃/대기값(전체 약 9~10초). */
     const val DEFAULT_HARD_TIMEOUT_MS = 9_500L
