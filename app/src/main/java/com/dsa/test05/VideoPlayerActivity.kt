@@ -141,6 +141,9 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var playerErrorRetried = false
     private var stage0PlaybackFailed = false
     private var serverProxyTried = false
+    // v1.43: 재생 경로 캐시(netKey|videoId) 상태 — 현재 영상의 네트워크 키와 /private-proxy 사용 여부
+    private var routeNetKey = PlaybackRouteRules.NET_OTHER
+    private var currentIsProxy = false
 
     private val policy = PlayerFallbackPolicy()
     private var fallbackInProgress = false
@@ -162,7 +165,8 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var awaitingPhoneIt = false
     private var phoneItToken = 0
     private var phonePlaybackFailed = false
-    private var phoneForceNoCookie = true
+    // v1.43: 초기값을 loadCurrentVideo() 리셋과 같은 false 로 정리(첫 요청은 쿠키 포함으로 일관)
+    private var phoneForceNoCookie = false
     private var phoneTriedCookieToggle = false
     private var phoneTriedFreshSts = false
     private var lastPhoneErrorDetail = ""
@@ -490,6 +494,16 @@ class VideoPlayerActivity : AppCompatActivity() {
                     }
                 }
                 if (sel != null && sel.source == StreamSource.PHONE && !phonePlaybackFailed) {
+                    // v1.43: 탐색(seek)·후반부 PHONE 403 → phoneStable 즉시 해제 후 SERVER 전환(쿠키 토글/새 STS 재시도 생략)
+                    val routeCache = PlaybackRouteCacheProvider.get(this@VideoPlayerActivity)
+                    val posBeyond = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                    val beyondIntro = startupMeasured || firstReadyForLoad || pendingStartMs > 0L || posBeyond > 15_000L
+                    if (httpCode == 403 && beyondIntro && routeCache.isPhoneStable(routeNetKey, currentVideoId)) {
+                        routeCache.releasePhoneStable(routeNetKey, currentVideoId)
+                        PlaybackDebugLog.add("ROUTE", "phone_stable_release id=$currentVideoId reason=phone403 pos=$posBeyond")
+                        phoneTriedCookieToggle = true
+                        phoneTriedFreshSts = true
+                    }
                     val hasServerFb = ServerResolverRules.isActive(ServerResolverStore(this@VideoPlayerActivity).load())
                     if (httpCode == 403 && !phoneTriedCookieToggle && !hasServerFb) {
                         phoneTriedCookieToggle = true
@@ -546,21 +560,19 @@ class VideoPlayerActivity : AppCompatActivity() {
                     return
                 }
                 if (sel != null && sel.source == StreamSource.SERVER && !stage0PlaybackFailed) {
-                    if (httpCode == 403 && !serverProxyTried) {
+                    val routeCache = PlaybackRouteCacheProvider.get(this@VideoPlayerActivity)
+                    if (currentIsProxy || serverProxyTried) {
+                        // v1.43: /private-proxy 실패 → 해당 netKey|videoId 키 즉시 삭제 + 메모리 10분 차단 → Stage 1
+                        routeCache.noteProxyFailed(routeNetKey, currentVideoId)
+                        PlaybackDebugLog.add("SRV", "proxy_failed id=$currentVideoId code=$httpCode")
+                    } else if (httpCode == 403) {
                         val pCfg = ServerResolverStore(this@VideoPlayerActivity).load()
                         val pBase = ServerResolverRules.normalizeBaseUrl(pCfg.baseUrl)
                         if (pBase != null && pCfg.apiToken.isNotBlank() && ServerResolverRules.isActive(pCfg)) {
                             serverProxyTried = true
-                            val mh = ServerResolverRules.DEFAULT_MAX_HEIGHT
-                            val vProxy = "$pBase/private-proxy?video_id=$currentVideoId&track=video&max_height=$mh"
-                            val aProxy = "$pBase/private-proxy?video_id=$currentVideoId&track=audio&max_height=$mh"
-                            val pHdrs = mapOf(ServerResolverRules.HEADER_API_KEY to pCfg.apiToken)
-                            val proxied: StreamSelection = when (sel) {
-                                is StreamSelection.Merged -> sel.copy(videoUrl = vProxy, audioUrl = aProxy, httpHeaders = pHdrs)
-                                is StreamSelection.Progressive -> sel.copy(url = vProxy, httpHeaders = pHdrs)
-                                else -> sel
-                            }
+                            val proxied = buildProxySelection(sel, pBase, pCfg.apiToken, currentVideoId)
                             if (proxied !== sel) {
+                                routeCache.markProxyOnly(routeNetKey, currentVideoId)
                                 val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
                                 PlaybackDebugLog.add("SRV", "proxy_fb id=$currentVideoId")
                                 applySelection(proxied, pos.coerceAtLeast(0L), announceResume = false, showLoading = true)
@@ -855,6 +867,8 @@ class VideoPlayerActivity : AppCompatActivity() {
         playerErrorRetried = false
         stage0PlaybackFailed = false
         serverProxyTried = false
+        currentIsProxy = false
+        routeNetKey = AndroidNetKey.current(this)
         phonePlaybackFailed = false
         phoneForceNoCookie = false
         phoneTriedCookieToggle = false
@@ -893,12 +907,14 @@ class VideoPlayerActivity : AppCompatActivity() {
         }
         val serverConfig = ServerResolverStore(this).load()
         val nowMs = System.currentTimeMillis()
+        val routeCache = PlaybackRouteCacheProvider.get(this)
+        val proxyFailedNow = routeCache.isSrvProxyFailed(routeNetKey, currentVideoId)
         val cached = StreamPrefetchCache.get(
             currentVideoId,
             ServerResolverRules.DEFAULT_MAX_HEIGHT,
             nowMs
         )
-        if (cached != null && !(cached.selection.source == StreamSource.SERVER && isSrv403Skipped(currentVideoId))) {
+        if (cached != null && !(cached.selection.source == StreamSource.SERVER && (isSrv403Skipped(currentVideoId) || proxyFailedNow))) {
             if (cached.selection.source == StreamSource.PHONE) {
                 // v1.22: 폰 직접 인증 InnerTube 성공 결과를 인메모리 캐시에서 즉시 재생(서버 호출 0).
                 diagnostics = diagnostics.copy(
@@ -939,15 +955,23 @@ class VideoPlayerActivity : AppCompatActivity() {
         // 직접 호출해 HD 평문 URL 을 즉시 받습니다(서버 oravm1 요청 0회, 예산 4.5초).
         // 실패/암호화/저화질이면 지체 없이 기존 서버 Stage 0 → Stage 1 → Stage 2 → 웹 폴백으로 내려갑니다.
         diagnostics = diagnostics.copy(prefetch = "MISS")
-        if (isSrv403Skipped(currentVideoId)) {
-            PlaybackDebugLog.add("SRV", "direct_stage1 id=$currentVideoId")
+        // v1.43: srvProxyFailed(메모리 10분) → Stage 1 직행, isSrv403Skipped → Stage 1 직행
+        if (isSrv403Skipped(currentVideoId) || proxyFailedNow) {
+            if (isSrv403Skipped(currentVideoId)) PlaybackDebugLog.add("SRV", "direct_stage1 id=$currentVideoId")
+            if (proxyFailedNow) PlaybackDebugLog.add("SRV", "proxy_failed_stage1 id=$currentVideoId")
             loadingText.text = "웹 세션으로 준비 중…"
             startExtraction(0)
             return
         }
         loadingText.text = "즉시 재생 준비 중…"
+        val phoneStableNow = routeCache.isPhoneStable(routeNetKey, currentVideoId)
         if (ServerResolverRules.isActive(serverConfig)) {
-            warmServerForCurrentVideo(serverConfig, currentVideoId)
+            if (phoneStableNow) {
+                // v1.43: phoneStable 이면 서버 워밍을 생략합니다.
+                PlaybackDebugLog.add("SRV", "warm_skip_phone_stable id=$currentVideoId")
+            } else {
+                warmServerForCurrentVideo(serverConfig, currentVideoId)
+            }
         }
         startPhoneInnerTube(
             videoId = currentVideoId,
@@ -1069,7 +1093,9 @@ class VideoPlayerActivity : AppCompatActivity() {
                     toast("선택한 화질은 바로 재생할 수 없습니다")
                     return
                 }
-                if (ServerResolverRules.isActive(serverConfig)) {
+                val srvActive = ServerResolverRules.isActive(serverConfig)
+                val proxyFailed = srvActive && PlaybackRouteCacheProvider.get(this@VideoPlayerActivity).isSrvProxyFailed(routeNetKey, currentVideoId)
+                if (srvActive && !proxyFailed) {
                     // 실패 시 지체 없이 기존 서버 Stage 0(/private-resolve)으로 내려갑니다.
                     loadingText.text = "서버 고화질 준비 중…"
                     diagnostics = diagnostics.copy(stage = "0", status = "", error = "")
@@ -1082,8 +1108,13 @@ class VideoPlayerActivity : AppCompatActivity() {
                         qualitySwitch = false
                     )
                 } else {
-                    // 서버 미설정도 안전 코드만 남기고 기존 Stage 1(WebView 추출)로 이어갑니다.
-                    diagnostics = diagnostics.copy(stage = "0", status = PrivateResolveClient.STATUS_DISABLED)
+                    if (proxyFailed) {
+                        // v1.43: srvProxyFailed(메모리 10분) → 서버를 건너뛰고 Stage 1 직행
+                        PlaybackDebugLog.add("SRV", "proxy_failed_stage1 id=$currentVideoId")
+                    } else {
+                        // 서버 미설정도 안전 코드만 남기고 기존 Stage 1(WebView 추출)로 이어갑니다.
+                        diagnostics = diagnostics.copy(stage = "0", status = PrivateResolveClient.STATUS_DISABLED)
+                    }
                     startExtraction(0)
                 }
             }
@@ -1143,6 +1174,11 @@ class VideoPlayerActivity : AppCompatActivity() {
      */
     private fun warmServerForCurrentVideo(config: ServerResolverConfig, videoId: String) {
         if (destroyed || !ServerResolverRules.isActive(config)) return
+        val routeCache = PlaybackRouteCacheProvider.get(this)
+        if (routeCache.isSrvProxyFailed(routeNetKey, videoId)) {
+            PlaybackDebugLog.add("SRV", "warm_skip_proxy_failed id=$videoId")
+            return
+        }
         if (bgSrvInFlightId == videoId || (bgSrvVideoId == videoId && bgSrvOutcome != null)) return
         bgSrvVideoId = videoId
         bgSrvOutcome = null
@@ -1162,14 +1198,23 @@ class VideoPlayerActivity : AppCompatActivity() {
             if (bgSrvInFlightId == videoId) bgSrvInFlightId = ""
             if (outcome is ServerResolveOutcome.Success && bgSrvVideoId == videoId) {
                 bgSrvOutcome = outcome
+                // v1.43: 웜 결과는 늦게 끝나더라도 항상 인메모리 캐시에 저장해 다음 재생에서 바로 씁니다.
+                StreamPrefetchCache.put(videoId, maxHeight, outcome, System.currentTimeMillis())
                 handler.post {
                     if (destroyed || currentVideoId != videoId) return@post
+                    val phoneInPlay = !awaitingPhoneIt && currentSelection?.source == StreamSource.PHONE
+                    if (phoneInPlay) {
+                        // v1.43: 이미 PHONE 재생 중 → 끊지 않고 캐시에만 저장합니다.
+                        PlaybackDebugLog.add("SRV", "warm_late_cached id=$videoId")
+                        return@post
+                    }
                     if (bgSrvWaiting || awaitingPhoneIt) {
                         PlaybackDebugLog.add("SRV", "warm_beat_phone id=$videoId")
                         if (awaitingPhoneIt) cancelPhoneInnerTube()
                         bgSrvWaiting = false
                         awaitingStage0 = false
-                        onStage0Result(outcome, qualitySwitch = false, keepPos = pendingStartMs, restorePlay = true, requestedMaxHeight = maxHeight, fromCache = true)
+                        // v1.43: warm_beat_phone 결과가 캐시에 저장되지 않던 버그 수정(fromCache = false)
+                        onStage0Result(outcome, qualitySwitch = false, keepPos = pendingStartMs, restorePlay = true, requestedMaxHeight = maxHeight, fromCache = false)
                     }
                 }
             } else {
@@ -1191,6 +1236,12 @@ class VideoPlayerActivity : AppCompatActivity() {
         qualitySwitch: Boolean
     ) {
         if (destroyed) return
+        // v1.43: /private-proxy 실패가 10분 메모리에 남아 있으면 서버를 건너뛰고 Stage 1 로 갑니다.
+        if (PlaybackRouteCacheProvider.get(this).isSrvProxyFailed(routeNetKey, videoId)) {
+            PlaybackDebugLog.add("SRV", "proxy_failed_skip id=$videoId")
+            if (!qualitySwitch) startExtraction(0)
+            return
+        }
         if (!qualitySwitch && bgSrvVideoId == videoId) {
             bgSrvOutcome?.let { ready ->
                 PlaybackDebugLog.add("SRV", "warm_hit id=$videoId")
@@ -1808,7 +1859,13 @@ class VideoPlayerActivity : AppCompatActivity() {
         noticeOverlay.visibility = View.GONE
         policy.onManualRetry()
         StreamPrefetchCache.invalidate(currentVideoId)
-        PlaybackDebugLog.add("RETRY", "manual id=$currentVideoId")
+        // v1.43: 다시 시도 시 해당 (netKey, videoId) 경로 캐시·실패 플래그·1MB 프로브 제한을 초기화합니다.
+        val liveNetKey = AndroidNetKey.current(this)
+        PlaybackRouteCacheProvider.get(this).clearKey(liveNetKey, currentVideoId)
+        if (liveNetKey != routeNetKey) PlaybackRouteCacheProvider.get(this).clearKey(routeNetKey, currentVideoId)
+        clearSrv403Skipped(currentVideoId)
+        PhoneRangeDataSource.resetProbe1M(currentVideoId)
+        PlaybackDebugLog.add("RETRY", "manual id=$currentVideoId route_cleared=1")
         toast("다시 시도합니다")
         loadCurrentVideo()
     }
@@ -1825,6 +1882,33 @@ class VideoPlayerActivity : AppCompatActivity() {
         noticeOverlay.visibility = View.VISIBLE
     }
 
+    /** /private-proxy 직행·폴백 폴딩용 선택 복제본(영상/오디오 URL 만 프록시 경로로 바꿉니다). */
+    private fun buildProxySelection(
+        selection: StreamSelection,
+        baseUrl: String,
+        apiToken: String,
+        videoId: String,
+        maxHeight: Int = ServerResolverRules.DEFAULT_MAX_HEIGHT
+    ): StreamSelection {
+        val vProxy = "$baseUrl/private-proxy?video_id=$videoId&track=video&max_height=$maxHeight"
+        val aProxy = "$baseUrl/private-proxy?video_id=$videoId&track=audio&max_height=$maxHeight"
+        val pHdrs = mapOf(ServerResolverRules.HEADER_API_KEY to apiToken)
+        return when (selection) {
+            is StreamSelection.Merged -> selection.copy(videoUrl = vProxy, audioUrl = aProxy, httpHeaders = pHdrs)
+            is StreamSelection.Progressive -> selection.copy(url = vProxy, httpHeaders = pHdrs)
+            else -> selection
+        }
+    }
+
+    private fun isProxySelection(selection: StreamSelection): Boolean {
+        val u = when (selection) {
+            is StreamSelection.Merged -> selection.videoUrl
+            is StreamSelection.Progressive -> selection.url
+            else -> ""
+        }
+        return u.contains("/private-proxy?")
+    }
+
     private fun applySelection(
         selection: StreamSelection,
         startAtMs: Long,
@@ -1833,41 +1917,87 @@ class VideoPlayerActivity : AppCompatActivity() {
     ) {
         val exo = player ?: return
         if (destroyed) return
-        currentSelection = selection
-        if (selection.source == StreamSource.PHONE || selection.source == StreamSource.SERVER) TvHotspotProxyServer.setCurrentStream(currentVideoId, currentTitle, selection)
+        // v1.43: proxyOnly 경로 캐시면 /private-proxy 로 직행합니다([SRV] proxy_only_direct).
+        val routeCache = PlaybackRouteCacheProvider.get(this)
+        var sel = selection
+        var proxyDirect = sel.source == StreamSource.SERVER && isProxySelection(sel)
+        if (sel.source == StreamSource.SERVER && !proxyDirect && routeCache.isProxyOnly(routeNetKey, currentVideoId)) {
+            val cfg = ServerResolverStore(this).load()
+            val base = ServerResolverRules.normalizeBaseUrl(cfg.baseUrl)
+            if (base != null && cfg.apiToken.isNotBlank() && ServerResolverRules.isActive(cfg)) {
+                val proxied = buildProxySelection(sel, base, cfg.apiToken, currentVideoId)
+                if (proxied !== sel) {
+                    sel = proxied
+                    proxyDirect = true
+                    PlaybackDebugLog.add("SRV", "proxy_only_direct id=$currentVideoId")
+                }
+            }
+        }
+        currentIsProxy = proxyDirect
+        currentSelection = sel
+        if (sel.source == StreamSource.PHONE || sel.source == StreamSource.SERVER) TvHotspotProxyServer.setCurrentStream(currentVideoId, currentTitle, sel)
         if (showLoading) {
             loadingText.text = "고화질 재생 준비 중…"
             loadingOverlay.visibility = View.VISIBLE
         }
 
+        val cookieStartMs = SystemClock.elapsedRealtime()
         val cookie = readYouTubeCookieHeader()
-        val captured = when (selection.source) {
+        val cookieMs = (SystemClock.elapsedRealtime() - cookieStartMs).coerceAtLeast(0L)
+        val captured = when (sel.source) {
             StreamSource.CAPTURED -> synchronized(captureLock) { HashMap(capturedHeaders) }
-            StreamSource.SERVER -> selection.httpHeaders
-            StreamSource.PHONE -> selection.httpHeaders
+            StreamSource.SERVER -> sel.httpHeaders
+            StreamSource.PHONE -> sel.httpHeaders
             StreamSource.DIRECT -> emptyMap()
         }
         val headers = LinkedHashMap<String, String>()
-        headers["Referer"] = captured["Referer"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com/"
-        headers["Origin"] = captured["Origin"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com"
-        val sendCookie = cookie.isNotBlank() && !(selection.source == StreamSource.PHONE && phoneForceNoCookie)
-        if (sendCookie) headers["Cookie"] = cookie
-        PlaybackDebugLog.add("APPLY", "src=${selection.source} h=${selection.height} sendCookie=$sendCookie origin=${headers["Origin"]} ref=${headers["Referer"]}")
-        captured[ServerResolverRules.HEADER_API_KEY]?.takeIf { it.isNotBlank() }?.let { apiKey ->
-            headers[ServerResolverRules.HEADER_API_KEY] = apiKey
-            headers.remove("Cookie")
+        var sendCookie = false
+        if (proxyDirect) {
+            // v1.43: /private-proxy 직행·폴백은 불필요한 Origin/Referer/Cookie 를 보내지 않고 X-API-Key 만 보냅니다.
+            val apiKey = captured[ServerResolverRules.HEADER_API_KEY]?.takeIf { it.isNotBlank() }
+                ?: sel.httpHeaders[ServerResolverRules.HEADER_API_KEY].orEmpty()
+            if (apiKey.isNotBlank()) headers[ServerResolverRules.HEADER_API_KEY] = apiKey
+        } else {
+            headers["Referer"] = captured["Referer"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com/"
+            headers["Origin"] = captured["Origin"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com"
+            sendCookie = cookie.isNotBlank() && !(sel.source == StreamSource.PHONE && phoneForceNoCookie)
+            if (sendCookie) headers["Cookie"] = cookie
+            captured[ServerResolverRules.HEADER_API_KEY]?.takeIf { it.isNotBlank() }?.let { apiKey ->
+                headers[ServerResolverRules.HEADER_API_KEY] = apiKey
+                headers.remove("Cookie")
+                sendCookie = false
+            }
         }
+        PlaybackDebugLog.add(
+            "APPLY",
+            "src=${sel.source} h=${sel.height} sendCookie=$sendCookie proxy=$proxyDirect cookieMs=$cookieMs " +
+                "origin=${headers["Origin"] ?: "-"} ref=${headers["Referer"] ?: "-"}"
+        )
         val userAgent = captured["User-Agent"]?.takeIf { it.isNotBlank() } ?: PLAYER_UA
 
-        val httpFactory: DataSource.Factory = if (selection.source == StreamSource.PHONE || selection.source == StreamSource.SERVER) {
-            PhoneRangeDataSource.Factory(userAgent, headers)
+        val rangeSource = sel.source == StreamSource.PHONE || sel.source == StreamSource.SERVER
+        val netKeySnapshot = routeNetKey
+        val videoIdSnapshot = currentVideoId
+        val phoneStableCallback: (() -> Unit)? = if (sel.source == StreamSource.PHONE) {
+            {
+                PlaybackRouteCacheProvider.get(applicationContext).markPhoneStable(netKeySnapshot, videoIdSnapshot)
+            }
+        } else null
+        val videoFactory: DataSource.Factory
+        val audioFactory: DataSource.Factory
+        if (rangeSource) {
+            // v1.43: 트랙별( video=512KB/1MB, audio 동일 청크) 구분과 2MB phoneStable 계측을 위한 별도 DataSource
+            videoFactory = PhoneRangeDataSource.Factory(userAgent, headers, sel.source, "video", videoIdSnapshot, phoneStableCallback)
+            audioFactory = PhoneRangeDataSource.Factory(userAgent, headers, sel.source, "audio", videoIdSnapshot, null)
         } else {
-            DefaultHttpDataSource.Factory()
+            val direct = DefaultHttpDataSource.Factory()
                 .setUserAgent(userAgent)
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(5_000)
                 .setReadTimeoutMs(12_000)
                 .setDefaultRequestProperties(headers)
+            videoFactory = direct
+            audioFactory = direct
         }
         val fastErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
@@ -1885,31 +2015,33 @@ class VideoPlayerActivity : AppCompatActivity() {
                 return super.getRetryDelayMsFor(loadErrorInfo)
             }
         }
-        val sourceFactory = DefaultMediaSourceFactory(httpFactory)
+        val videoSourceFactory = DefaultMediaSourceFactory(videoFactory)
+            .setLoadErrorHandlingPolicy(fastErrorPolicy)
+        val audioSourceFactory = DefaultMediaSourceFactory(audioFactory)
             .setLoadErrorHandlingPolicy(fastErrorPolicy)
 
         try {
-            val source = when (selection) {
+            val source = when (sel) {
                 is StreamSelection.Merged -> {
                     val videoItem = MediaItem.Builder()
-                        .setUri(selection.videoUrl)
+                        .setUri(sel.videoUrl)
                         .setMediaId(currentVideoId)
                         .build()
                     val audioItem = MediaItem.Builder()
-                        .setUri(selection.audioUrl)
+                        .setUri(sel.audioUrl)
                         .setMediaId("${currentVideoId}-audio")
                         .build()
                     MergingMediaSource(
-                        sourceFactory.createMediaSource(videoItem),
-                        sourceFactory.createMediaSource(audioItem)
+                        videoSourceFactory.createMediaSource(videoItem),
+                        audioSourceFactory.createMediaSource(audioItem)
                     )
                 }
                 is StreamSelection.Progressive -> {
                     val item = MediaItem.Builder()
-                        .setUri(selection.url)
+                        .setUri(sel.url)
                         .setMediaId(currentVideoId)
                         .build()
-                    sourceFactory.createMediaSource(item)
+                    videoSourceFactory.createMediaSource(item)
                 }
                 is StreamSelection.WebFallback -> return
             }
@@ -1920,16 +2052,17 @@ class VideoPlayerActivity : AppCompatActivity() {
             }
             exo.playbackParameters = PlaybackParameters(currentSpeed)
             exo.prepare()
-            val sourceLabel = sourceLabelFor(selection.source)
+            PlaybackDebugLog.add("PREP", "src=${sel.source} h=${sel.height} startAtMs=$startAtMs proxy=$proxyDirect")
+            val sourceLabel = sourceLabelFor(sel.source)
             if (startAtMs > 0L) {
                 if (announceResume) {
-                    toast("이어보기 ${formatDuration(startAtMs)} · ${selection.qualityLabel} ($sourceLabel)")
+                    toast("이어보기 ${formatDuration(startAtMs)} · ${sel.qualityLabel} ($sourceLabel)")
                 }
             } else if (announceResume) {
-                toast("ExoPlayer · ${selection.qualityLabel} ($sourceLabel)")
+                toast("ExoPlayer · ${sel.qualityLabel} ($sourceLabel)")
             }
             exo.playWhenReady = true
-            updateQualityChip(selection)
+            updateQualityChip(sel)
             updatePlayUi()
             stopExtractorPage()
             // 재생이 시작되면 플레이리스트의 다음 영상 1개를 백그라운드에서 조용히 미리 해석합니다.
@@ -2440,6 +2573,9 @@ class VideoPlayerActivity : AppCompatActivity() {
             (srv403SkipUntil[videoId] ?: 0L) > System.currentTimeMillis()
         private fun markSrv403Skipped(videoId: String) {
             if (videoId.isNotBlank()) srv403SkipUntil[videoId] = System.currentTimeMillis() + SRV_403_SKIP_MS
+        }
+        private fun clearSrv403Skipped(videoId: String) {
+            if (videoId.isNotBlank()) srv403SkipUntil.remove(videoId)
         }
         const val EXTRA_FROM_PLAYER = "extra_from_player"
 

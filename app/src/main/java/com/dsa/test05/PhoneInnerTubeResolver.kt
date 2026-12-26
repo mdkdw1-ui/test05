@@ -349,7 +349,14 @@ object PhoneInnerTubeResolver {
         val executor = Executors.newFixedThreadPool(RESOLVE_CLIENTS.size) { r ->
             Thread(r, "phone-it-${seq.incrementAndGet()}").apply { isDaemon = true }
         }
-        val webCreatorSts = if (decipher === EjsWebViewCipherDecipher) EjsWebViewCipherDecipher.currentSignatureTimestamp() else null
+        // v1.43: 출발 전 STS 동기 블로킹 제거 — 캐시가 신선하면 즉시 사용하고, 미캐시면 비동기 워밍만 걸어 둡니다.
+        val useEjs = decipher === EjsWebViewCipherDecipher
+        if (useEjs && EjsWebViewCipherDecipher.cachedSignatureTimestampIfFresh() == null) {
+            EjsWebViewCipherDecipher.warmSignatureTimestampAsync()
+        }
+        val stsProvider: () -> Int? = {
+            if (useEjs) EjsWebViewCipherDecipher.cachedSignatureTimestampIfFresh() else null
+        }
         try {
             for (client in RESOLVE_CLIENTS) {
                 executor.execute {
@@ -359,12 +366,47 @@ object PhoneInnerTubeResolver {
                             failures.add(PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()), client = client.clientName))
                             return@execute
                         }
-                        val fetched = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, cipherCandidates, webCreatorSts)
+                        val fetched = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, cipherCandidates, stsProvider)
                         val outcome = fetched.first
                         if (outcome is PhoneInnerTubeOutcome.Success) {
                             if (winner.compareAndSet(null, outcome)) done.countDown()
                         } else {
-                            failures.add(outcome as PhoneInnerTubeOutcome.Failure)
+                            val failure = outcome as PhoneInnerTubeOutcome.Failure
+                            failures.add(failure)
+                            // v1.43: WEB_CREATOR 가 CIPHER_ONLY 를 받으면 나머지 3개 대기 없이 즉시 EJS 복호화를 시작합니다.
+                            val body = fetched.second
+                            if (client.clientName == "WEB_CREATOR" && failure.status == STATUS_CIPHER_ONLY &&
+                                decipher != null && !body.isNullOrBlank()
+                            ) {
+                                PlaybackDebugLog.add(
+                                    "ITUBE_EARLY",
+                                    "c=WEB_CREATOR st=CIPHER_ONLY ms=${elapsed(startMs, clock())}"
+                                )
+                                val solved = try {
+                                    PhoneCipherHelper.selectAndDecipher(
+                                        body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher
+                                    )
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (solved is PhoneInnerTubeOutcome.Success &&
+                                    (preferHeight != null || solved.height >= MIN_HD_HEIGHT)
+                                ) {
+                                    cipherCandidates.removeIf { it.second.clientName == "WEB_CREATOR" }
+                                    PlaybackDebugLog.add(
+                                        "ITUBE_EARLY",
+                                        "c=WEB_CREATOR ok h=${solved.height} ms=${elapsed(startMs, clock())}"
+                                    )
+                                    if (winner.compareAndSet(null, solved)) done.countDown()
+                                } else {
+                                    val d = when (solved) {
+                                        is PhoneInnerTubeOutcome.Failure -> solved.detail.take(24)
+                                        is PhoneInnerTubeOutcome.Success -> "LOWRES_${solved.height}"
+                                        else -> "none"
+                                    }
+                                    PlaybackDebugLog.add("ITUBE_EARLY", "c=WEB_CREATOR fail d=$d ms=${elapsed(startMs, clock())}")
+                                }
+                            }
                         }
                     } catch (_: Exception) {
                         failures.add(PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsed(startMs, clock()), client = client.clientName))
@@ -458,12 +500,14 @@ object PhoneInnerTubeResolver {
         startMs: Long,
         remainingMs: Long,
         cipherCandidates: ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>?,
-        signatureTimestamp: Int? = null
+        signatureTimestampProvider: () -> Int? = { null }
     ): Pair<PhoneInnerTubeOutcome, String?> {
         val connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val headers = buildClientHeaders(client, cookie, sapisid, nowSec)
-        val body = buildRequestBody(client, videoId, signatureTimestamp = if (client.clientName in setOf("TVHTML5", "MWEB", "WEB", "WEB_CREATOR")) signatureTimestamp else null)
+        val wantsSts = client.clientName in setOf("TVHTML5", "MWEB", "WEB", "WEB_CREATOR")
+        val signatureTimestamp = if (wantsSts) signatureTimestampProvider() else null
+        val body = buildRequestBody(client, videoId, signatureTimestamp = signatureTimestamp)
         val result = try {
             fetcher.post(PLAYER_URL, headers, body, connectTimeout, readTimeout)
         } catch (_: SocketTimeoutException) {
@@ -490,7 +534,7 @@ object PhoneInnerTubeResolver {
             ) to null
         }
         val outcome = evaluateResponse(result.body, preferHeight, elapsedNow, client)
-        val stsTag = if (client.clientName in setOf("TVHTML5", "MWEB", "WEB", "WEB_CREATOR")) (signatureTimestamp ?: 0).toString() else "na"
+        val stsTag = if (wantsSts) (signatureTimestamp ?: 0).toString() else "na"
         PlaybackDebugLog.add("ITUBE", "c=${client.clientName} http=${result.statusCode} sts=$stsTag st=${outcome.status} ms=$elapsedNow d=${(outcome as? PhoneInnerTubeOutcome.Failure)?.detail.orEmpty().ifBlank { "na" }}")
         if (outcome is PhoneInnerTubeOutcome.Failure &&
             (outcome.status == STATUS_CIPHER_ONLY || outcome.status == STATUS_LOW_RES_ONLY) &&

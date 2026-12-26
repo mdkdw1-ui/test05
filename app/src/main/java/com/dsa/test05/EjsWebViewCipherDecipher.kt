@@ -64,6 +64,8 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
     private val initStarted = AtomicBoolean(false)
     private val readyLatch = CountDownLatch(1)
     private val solveLock = Any()
+    private val metaLock = Any()
+    private val warmStsStarted = AtomicBoolean(false)
     private val reqSeq = AtomicInteger(0)
 
     private val pendingRequests = ConcurrentHashMap<Int, String>()
@@ -105,12 +107,110 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         @Volatile var payload: String = ""
     )
 
-    /** 앱 Activity onCreate() 에서 호출해 숨김 WebView 를 미리 데워둡니다. */
+    /**
+     * 앱 Activity onCreate() 에서 호출해 숨김 WebView 를 미리 데워둡니다.
+     * v1.43: 백그라운드 1회 메타/STS 조회 + 디스크 캐시 V8 메모리(window.__ejsPre) 사전 시딩을 함께 시작합니다.
+     */
     fun init(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
         if (!initStarted.compareAndSet(false, true)) return
         mainHandler.post { createWebViewOnMain(ctx) }
+        Thread({ warmInit() }, "ejs-warm-init").start()
+    }
+
+    /** v1.43: 백그라운드에서 watch 메타/STS 를 미리 조회하고 디스크 캐시 전처리 플레이어를 V8 메모리에 시딩합니다. */
+    private fun warmInit() {
+        val t0 = System.currentTimeMillis()
+        try {
+            val (_, hash) = resolvePlayerMeta()
+            if (cachedSignatureTimestamp <= 0 && cachedPlayerUrl.isNotEmpty()) {
+                val baseJs = fetchText(cachedPlayerUrl)
+                SIG_TS_REGEX.find(baseJs)?.groupValues?.get(1)?.toIntOrNull()?.let { sts ->
+                    if (sts > 0) {
+                        cachedSignatureTimestamp = sts
+                        lastStsSource = "basejs"
+                    }
+                }
+            }
+            val pre = readPreprocessedFromDisk(hash)
+            var seeded = false
+            if (pre.isNotEmpty()) {
+                val ready = try {
+                    readyLatch.await(WEBVIEW_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    false
+                }
+                if (ready && webViewReady) {
+                    seeded = seedResidentFromDisk(hash, pre)
+                }
+            }
+            PlaybackDebugLog.add(
+                "EJS",
+                "warm_init hash=$hash sts=$cachedSignatureTimestamp src=$lastStsSource pre=${if (pre.isNotEmpty()) "disk" else "none"} seeded=$seeded ms=${System.currentTimeMillis() - t0}"
+            )
+        } catch (e: Exception) {
+            PlaybackDebugLog.add("EJS", "warm_init_err=${e.javaClass.simpleName} ms=${System.currentTimeMillis() - t0}")
+        }
+    }
+
+    /** 디스크 캐시 전처리 플레이어를 V8 메모리(window.__ejsPre)에 직접 주입합니다. */
+    private fun seedResidentFromDisk(hash: String, pre: String): Boolean {
+        val wv = webView ?: return false
+        return try {
+            val js = "window.__ejsSeedPre(" + JSONObject.quote(hash) + "," + JSONObject.quote(pre) + ");"
+            mainHandler.post {
+                try {
+                    wv.evaluateJavascript(js, null)
+                } catch (_: Exception) {
+                }
+            }
+            residentHash = hash
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * v1.43: 캐시된 STS 가 신선(PLAYER_META_TTL_MS 이내)하면 즉시 돌려줍니다. 네트워크를 타지 않습니다.
+     * resolveParallel() 출발 전 동기 블로킹을 없애기 위한 용도입니다.
+     */
+    fun cachedSignatureTimestampIfFresh(): Int? {
+        val sts = cachedSignatureTimestamp
+        if (sts <= 0) return null
+        val age = System.currentTimeMillis() - cachedPlayerAtMs
+        if (age in 0 until PLAYER_META_TTL_MS) return sts
+        return null
+    }
+
+    /** v1.43: 캐시된 STS 가 없으면 백그라운드에서 1회만 메타/STS 를 미리 조회합니다(비동기, 논블로킹). */
+    fun warmSignatureTimestampAsync() {
+        if (cachedSignatureTimestampIfFresh() != null) return
+        if (!warmStsStarted.compareAndSet(false, true)) return
+        Thread({
+            val t0 = System.currentTimeMillis()
+            try {
+                resolvePlayerMeta()
+                if (cachedSignatureTimestamp <= 0 && cachedPlayerUrl.isNotEmpty()) {
+                    val baseJs = fetchText(cachedPlayerUrl)
+                    SIG_TS_REGEX.find(baseJs)?.groupValues?.get(1)?.toIntOrNull()?.let { sts ->
+                        if (sts > 0) {
+                            cachedSignatureTimestamp = sts
+                            lastStsSource = "basejs"
+                        }
+                    }
+                }
+                PlaybackDebugLog.add(
+                    "EJS",
+                    "sts_warm=$cachedSignatureTimestamp src=$lastStsSource ms=${System.currentTimeMillis() - t0}"
+                )
+            } catch (e: Exception) {
+                PlaybackDebugLog.add("EJS", "sts_warm_err=${e.javaClass.simpleName} ms=${System.currentTimeMillis() - t0}")
+            } finally {
+                warmStsStarted.set(false)
+            }
+        }, "ejs-sts-warm").start()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -138,6 +238,14 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
                 $safeCore
                 window.__ejsPre = "";
                 window.__ejsPreHash = "";
+                window.__ejsSeedPre = function(hash, pre) {
+                  try {
+                    if (hash && pre) {
+                      window.__ejsPre = pre;
+                      window.__ejsPreHash = hash;
+                    }
+                  } catch (e) {}
+                };
                 window.__ejsRun = function(reqId) {
                   try {
                     var raw = EjsBridge.getRequestJson(reqId);
@@ -424,7 +532,9 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         ns: List<String>
     ): BatchResult? {
         val responses = out.optJSONArray("responses")
-            PlaybackDebugLog.add("EJS_S", "respLen=${responses?.length() ?: -1} hash=${cachedPlayerHash} sts=$cachedSignatureTimestamp") ?: return null
+        PlaybackDebugLog.add("EJS_S", "respLen=${responses?.length() ?: -1} hash=${cachedPlayerHash} sts=$cachedSignatureTimestamp")
+        // v1.43: responses == null 이면 NPE 대신 null 을 돌려줍니다(기존 elvis 버그 수정).
+        if (responses == null) return null
         val wantTypes = ArrayList<String>()
         if (sigs.isNotEmpty()) wantTypes.add("sig")
         if (ns.isNotEmpty()) wantTypes.add("n")
@@ -503,7 +613,7 @@ object EjsWebViewCipherDecipher : PhoneCipherDecipher {
         }
     }
 
-    private fun resolvePlayerMeta(): Pair<String, String> {
+    private fun resolvePlayerMeta(): Pair<String, String> = synchronized(metaLock) {
         val now = System.currentTimeMillis()
         if (cachedPlayerUrl.isNotEmpty() && cachedPlayerHash.isNotEmpty() && (now - cachedPlayerAtMs) < PLAYER_META_TTL_MS) {
             return cachedPlayerUrl to cachedPlayerHash
