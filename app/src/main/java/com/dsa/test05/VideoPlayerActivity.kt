@@ -187,6 +187,12 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var loadStartedAtMs = 0L
     private var startupMeasured = false
 
+    // v1.46: PHONE phoneStable 판정 모니터(선택 1건을 video/audio 가 공유)와 READY 후 3초 재판정 러너블
+    @Volatile private var phoneStabilityMonitor: PhoneStabilityMonitor? = null
+    private val phoneStableCheckRunnable = Runnable { phoneStabilityMonitor?.check() }
+    // v1.46: 영상당 URL 재해석 예산(최대 2회) — loadCurrentVideo 마다 새로 만듭니다.
+    @Volatile private var phoneRecoveryBudget: PhoneResolveBudget? = null
+
     private val handler = Handler(Looper.getMainLooper())
 
     private val speeds = floatArrayOf(1.0f, 1.25f, 1.5f, 2.0f)
@@ -418,6 +424,15 @@ class VideoPlayerActivity : AppCompatActivity() {
                             PlaybackDebugLog.add("READY", "id=$currentVideoId src=${currentSelection?.source} h=${currentSelection?.height} startupMs=$ms noCookie=$phoneForceNoCookie")
                         }
                         firstReadyForLoad = true
+                        // v1.46: phoneStable 은 READY 후 3초 무사고까지 확인한 뒤에만 판정합니다.
+                        if (currentSelection?.source == StreamSource.PHONE) {
+                            phoneStabilityMonitor?.onReady()
+                            handler.removeCallbacks(phoneStableCheckRunnable)
+                            handler.postDelayed(
+                                phoneStableCheckRunnable,
+                                PhoneStableRules.HOLD_AFTER_READY_MS + 50L
+                            )
+                        }
                         updatePlayUi()
                     }
                     Player.STATE_ENDED -> {
@@ -876,6 +891,8 @@ class VideoPlayerActivity : AppCompatActivity() {
         phoneForceNoCookie = false
         phoneTriedCookieToggle = false
         phoneTriedFreshSts = false
+        // v1.46: 영상(또는 수동 다시 시도)마다 URL 재해석 예산을 새로 엽니다.
+        phoneRecoveryBudget = null
         PlaybackDebugLog.add("LOAD", "id=$currentVideoId")
         lastPhoneErrorDetail = ""
         cancelBgUpgrade()
@@ -1350,6 +1367,52 @@ class VideoPlayerActivity : AppCompatActivity() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * v1.46: PHONE 403 복구 3단계 — URL 재해석.
+     * 같은 영상의 InnerTube player 를 폰에서 다시 호출(PhoneInnerTubeResolver + EjsWebViewCipherDecipher)해
+     * 같은 itag(없으면 같은 트랙)의 새 URL 을 돌려줍니다. URL·서명 원문은 로그에 남기지 않습니다.
+     */
+    private fun resolvePhoneUrlForRecovery(
+        videoId: String,
+        cookie: String,
+        preferHeight: Int?,
+        request: RangeRetryRules.ResolveRequest
+    ): RangeRetryRules.ResolveResult {
+        if (cookie.isBlank()) {
+            return RangeRetryRules.ResolveResult(
+                false, ms = 0L, matchedBy = "none", status = PhoneInnerTubeResolver.STATUS_NO_COOKIE
+            )
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        val outcome = try {
+            PhoneInnerTubeResolver.resolve(
+                videoId = videoId,
+                cookieHeader = cookie,
+                preferHeight = preferHeight,
+                decipher = EjsWebViewCipherDecipher
+            )
+        } catch (_: Exception) {
+            PhoneInnerTubeOutcome.Failure(PhoneInnerTubeResolver.STATUS_ERROR, 0L)
+        }
+        val ms = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+        if (outcome !is PhoneInnerTubeOutcome.Success) {
+            val status = (outcome as? PhoneInnerTubeOutcome.Failure)?.status ?: PhoneInnerTubeResolver.STATUS_ERROR
+            return RangeRetryRules.ResolveResult(
+                false, ms = ms, matchedBy = "none",
+                status = CapturedStreamRules.sanitizeToken(status, 18).ifBlank { "FAIL" }
+            )
+        }
+        val pick = RangeRetryRules.pickResolvedUrl(outcome.selection, request.track, request.itag)
+            ?: return RangeRetryRules.ResolveResult(false, ms = ms, matchedBy = "none", status = "NO_MATCH")
+        return RangeRetryRules.ResolveResult(
+            ok = true,
+            url = pick.url,
+            ms = ms,
+            matchedBy = pick.matchedBy,
+            status = PhoneInnerTubeResolver.STATUS_OK
+        )
     }
 
     private fun readYouTubeCookieHeader(): String {
@@ -1981,17 +2044,51 @@ class VideoPlayerActivity : AppCompatActivity() {
         val rangeSource = sel.source == StreamSource.PHONE || sel.source == StreamSource.SERVER
         val netKeySnapshot = routeNetKey
         val videoIdSnapshot = currentVideoId
-        val phoneStableCallback: (() -> Unit)? = if (sel.source == StreamSource.PHONE) {
-            {
-                PlaybackRouteCacheProvider.get(applicationContext).markPhoneStable(netKeySnapshot, videoIdSnapshot)
-            }
+        // v1.46: phoneStable 보수화 — audio 포함 전체 2MB + READY 후 3초 무사고 + 403 없음일 때만 판정합니다.
+        // 403 이 관찰되면 즉시 해제해 다음 탭부터 SERVER warm 을 다시 돌립니다.
+        val phoneMonitor: PhoneStabilityMonitor? = if (sel.source == StreamSource.PHONE) {
+            PhoneStabilityMonitor(
+                videoId = videoIdSnapshot,
+                separateAudio = sel is StreamSelection.Merged,
+                onStable = {
+                    PlaybackRouteCacheProvider.get(applicationContext).markPhoneStable(netKeySnapshot, videoIdSnapshot)
+                },
+                on403Release = { tr, it, p ->
+                    val had = PlaybackRouteCacheProvider.get(applicationContext)
+                        .releasePhoneStable(netKeySnapshot, videoIdSnapshot)
+                    PlaybackDebugLog.add(
+                        "ROUTE",
+                        "phone_stable_release id=$videoIdSnapshot reason=phone403_internal track=$tr itag=$it pos=$p had=${if (had) 1 else 0}"
+                    )
+                }
+            ).also { phoneStabilityMonitor = it }
+        } else {
+            phoneStabilityMonitor = null
+            null
+        }
+        // v1.46: PHONE 403 복구 3단계(URL 재해석) 훅 — 같은 영상·트랙·itag 의 새 URL 을 폰에서 다시 해석합니다.
+        val phoneRecoveryHooks: PhoneRecoveryHooks? = if (sel.source == StreamSource.PHONE && videoIdSnapshot.isNotBlank()) {
+            val resolveHeight = sel.height.takeIf { it > 0 }
+            val cookieSnapshot = readYouTubeCookieHeader()
+            val monitorRef = phoneMonitor
+            val budget = phoneRecoveryBudget
+                ?: PhoneResolveBudget(RangeRetryRules.MAX_RESOLVE_PER_VIDEO).also { phoneRecoveryBudget = it }
+            PhoneRecoveryHooks(
+                budget = budget,
+                resolveUrl = { req -> resolvePhoneUrlForRecovery(videoIdSnapshot, cookieSnapshot, resolveHeight, req) },
+                on403 = { tr, it, p, _ -> monitorRef?.on403(tr, it, p) }
+            )
         } else null
         val videoFactory: DataSource.Factory
         val audioFactory: DataSource.Factory
         if (rangeSource) {
             // v1.43: 트랙별( video=512KB/1MB, audio 동일 청크) 구분과 2MB phoneStable 계측을 위한 별도 DataSource
-            videoFactory = PhoneRangeDataSource.Factory(userAgent, headers, sel.source, "video", videoIdSnapshot, phoneStableCallback)
-            audioFactory = PhoneRangeDataSource.Factory(userAgent, headers, sel.source, "audio", videoIdSnapshot, null)
+            videoFactory = PhoneRangeDataSource.Factory(
+                userAgent, headers, sel.source, "video", videoIdSnapshot, null, phoneMonitor, phoneRecoveryHooks
+            )
+            audioFactory = PhoneRangeDataSource.Factory(
+                userAgent, headers, sel.source, "audio", videoIdSnapshot, null, phoneMonitor, phoneRecoveryHooks
+            )
         } else {
             val direct = DefaultHttpDataSource.Factory()
                 .setUserAgent(userAgent)

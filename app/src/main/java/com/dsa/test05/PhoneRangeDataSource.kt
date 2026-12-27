@@ -20,16 +20,20 @@ import java.util.concurrent.ConcurrentHashMap
  * 무-Range 요청 / `Accept-Encoding: identity` 조합에서 403 을 돌려줄 수 있습니다.
  * PROBE 에서 206 이 검증된 HttpURLConnection + bounded `Range: bytes=start-end` 로 청크 재생합니다.
  *
- * v1.43 재생경로·계측 업그레이드:
+ * v1.43 재생경로·계측:
  * - PHONE: pos=0 256KB → 이후 512KB 고정(2MB 승격 제거). SERVER/프록시: pos=0 256KB → 이후 1MB.
- * - (v1.45) openChunk(isFirst=false) 403 은 512KB → 256KB → 대체 호스트 순 내부 재시도(RangeRetryRules).
  * - [RNG_OPEN] / [RNG] 에 track, pos, len, dns(v6/v4/v6/dual/v4/dual/err), dnsMs, ttfbMs, redir, host 를 기록합니다.
  *   (원본 IP·전체 URL 은 절대 기록하지 않습니다.)
- * - v1.45: 첫 206 직후 별도 연결을 열던 [PROBE_1M] 프로브는 기본 OFF(RangeRetryRules.PROBE_1M_ENABLED=false,
- *   영상당 1줄 `[PROBE_1M] skipped=disabled_v145` 만 남기고 네트워크·스레드 없음).
- * - v1.45: 다음 청크(isFirst=false) 403 방어 강화 — 512KB → 256KB → 대체 호스트(가용할 때) 순으로
- *   내부 재시도하고 시도마다 `[RNG] retry403 ... code len host ms ok` 한 줄을 남긴 뒤 최종 실패만 ExoPlayer 로 넘깁니다.
- * - 누적 바이트 콜백: video 트랙 기준 2MB 돌파 시 [PHONE_STABLE] 기록 + phoneStable 영속화 콜백.
+ * - v1.45: 첫 206 직후 별도 연결을 열던 [PROBE_1M] 프로브는 기본 OFF(RangeRetryRules.PROBE_1M_ENABLED=false).
+ * - v1.46: PHONE 재생 중 403(첫 청크·다음 청크 모두)을 ExoPlayer 로 넘기기 전에 내부에서 흡수합니다.
+ *   1) 200~400ms 백오프 + 지터 후 같은 청크 크기로 1회 재시도(`retry`)
+ *   2) 청크 축소 사다리 `512k` → `256k` → `128k`(현재 크기보다 작은 단계만)
+ *   3) URL 재해석(`resolve`, 호출당 1회·영상당 2회) 후 같은 pos 를 새 URL 로 이어받기(성공 시 sticky)
+ *   4) 그래도 실패하면 마지막 예외를 ExoPlayer 로 전달 → 기존 SERVER 경로 전환
+ *   시도마다 `[RNG] 403recover ... itag= track= pos= len= step= code= ms= ok=`,
+ *   재해석은 `[RNG_RESOLVE] ... newHost= newSig= ms= ok=`, 결과는 `[PHONE_RECOVER] ...` 한 줄.
+ * - v1.46: phoneStable 은 activity 가 넘긴 [PhoneStabilityMonitor] 가 audio 포함 전체 2MB + READY 후 3초
+ *   무사고를 모두 만족할 때만 참이 되고, 403 이 나면 즉시 해제됩니다.
  */
 class PhoneRangeDataSource(
     private val userAgent: String,
@@ -37,8 +41,10 @@ class PhoneRangeDataSource(
     private val source: StreamSource = StreamSource.PHONE,
     private val track: String = "video",
     private val videoId: String = "",
+    /** v1.45 호환: 모니터가 없을 때만 쓰는 기존(video 트랙 2MB) phoneStable 콜백. */
     private val onPhoneStable: (() -> Unit)? = null,
-    private val explicitAltUrl: String? = null
+    private val stabilityMonitor: PhoneStabilityMonitor? = null,
+    private val recoveryHooks: PhoneRecoveryHooks? = null
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -48,10 +54,14 @@ class PhoneRangeDataSource(
         private val track: String = "video",
         private val videoId: String = "",
         private val onPhoneStable: (() -> Unit)? = null,
-        private val explicitAltUrl: String? = null
+        private val stabilityMonitor: PhoneStabilityMonitor? = null,
+        private val recoveryHooks: PhoneRecoveryHooks? = null
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
-            PhoneRangeDataSource(userAgent, HashMap(defaultHeaders), source, track, videoId, onPhoneStable, explicitAltUrl)
+            PhoneRangeDataSource(
+                userAgent, HashMap(defaultHeaders), source, track, videoId,
+                onPhoneStable, stabilityMonitor, recoveryHooks
+            )
     }
 
     companion object {
@@ -60,9 +70,9 @@ class PhoneRangeDataSource(
         const val PHONE_CHUNK_SIZE = 512L * 1024L
         /** SERVER / /private-proxy: pos=0 256KB → 이후 1MB. */
         const val SERVER_CHUNK_SIZE = 1024L * 1024L
-        /** 403 방어 시 줄이는 청크 크기. */
+        /** 403 방어 시 줄이는 청크 크기(v1.46: 512KB 방어 기준값 유지). */
         const val FALLBACK_CHUNK_SIZE = 512L * 1024L
-        /** phoneStable 판정: video 트랙 누적 2MB. */
+        /** phoneStable 판정 임계값: audio 포함 전체 2MB. */
         const val PHONE_STABLE_BYTES = 2L * 1024L * 1024L
         /** [PROBE_1M] Range: bytes=0-1048575 (정확히 1MB = 1,048,576 바이트). */
         const val PROBE_1M_RANGE_END = 1_048_575L
@@ -105,14 +115,14 @@ class PhoneRangeDataSource(
     private var cumulativeBytes = 0L
     private var stableNotified = false
 
-    // v1.45 403 재시도 상태
-    /** 이번 재시도에서만 쓰는 URL 재정의(대체 호스트 단계). */
+    // v1.46 403 복구 상태
+    /** 이번 복구 시도에서만 쓰는 URL 재정의(재해석된 새 URL 또는 null). */
     private var perAttemptUrlOverride: String? = null
-    /** 대체 호스트에서 성공했을 때 이후 청크에도 유지하는 URL. */
-    private var stickyAltUrl: String? = null
-    /** 직전까지 206/200 을 받은 최종 URL(리다이렉트 결과) — 대체 호스트 후보. */
-    private var lastGoodUrl: String? = null
-    /** 가장 최근 openChunk 가 실제로 응답받은(또는 403 을 받은) 최종 URL. */
+    /** 재해석으로 성공한 URL — 이후 청크에도 유지합니다(sticky, hooks 로 DataSource 재생성 후에도 공유). */
+    private var stickyResolvedUrl: String? = null
+
+    private fun stickyUrl(): String? = stickyResolvedUrl ?: recoveryHooks?.stickyUrl(track)
+    /** 가장 최근 openChunk 가 실제로 요청한(리다이렉트 포함) 최종 URL. */
     private var lastFinalUrl: String? = null
     /** 가장 최근 openChunk 응답 코드(200/206/416/오류). */
     private var lastResponseCode = 0
@@ -137,24 +147,14 @@ class PhoneRangeDataSource(
         stableNotified = false
         eof = false
         perAttemptUrlOverride = null
-        stickyAltUrl = null
-        lastGoodUrl = null
+        stickyResolvedUrl = null
         lastFinalUrl = null
         lastResponseCode = 0
         pos0FirstChunk = currentPos == 0L && chunkSize == INITIAL_POS0_CHUNK_SIZE
 
         transferInitializing(dataSpec)
-        try {
-            openChunk(isFirst = true)
-        } catch (e: HttpDataSource.InvalidResponseCodeException) {
-            if (e.responseCode == 403 && chunkSize > FALLBACK_CHUNK_SIZE) {
-                PlaybackDebugLog.add("RNG", "retry_512k track=$track pos=$currentPos first=1")
-                chunkSize = FALLBACK_CHUNK_SIZE
-                openChunk(isFirst = true)
-            } else {
-                throw e
-            }
-        }
+        // v1.46: 첫 청크(pos=0 256KB) 403 도 내부 복구(백오프 → 축소 → 재해석)로 흡수합니다.
+        openWithRecovery(isFirst = true)
 
         opened = true
         transferStarted(dataSpec)
@@ -197,8 +197,8 @@ class PhoneRangeDataSource(
                     eof = true
                     return C.RESULT_END_OF_INPUT
                 }
-                // v1.45: 다음 청크(isFirst=false) 403 방어 — 512KB → 256KB → 대체 호스트(가용 시) 내부 재시도.
-                val openedNext = openNextChunkWith403Retry()
+                // v1.46: 다음 청크 403 도 내부 복구(백오프 → 축소 → 재해석)로 흡수합니다.
+                val openedNext = openWithRecovery(isFirst = false)
                 if (!openedNext) {
                     eof = true
                     return C.RESULT_END_OF_INPUT
@@ -222,7 +222,7 @@ class PhoneRangeDataSource(
             if (bytesRead > 0) {
                 chunkBytes += bytesRead
                 cumulativeBytes += bytesRead
-                maybeNotifyPhoneStable()
+                onBytesRead(bytesRead)
             }
             if (bytesRead == -1) {
                 closeChunk()
@@ -254,11 +254,17 @@ class PhoneRangeDataSource(
     }
 
     /**
-     * video 트랙 누적 2MB 돌파 시 1회만 [PHONE_STABLE] 을 기록하고 phoneStable 영속화 콜백을 호출합니다.
+     * v1.46: 읽은 바이트를 activity 공유 모니터([PhoneStabilityMonitor])에 전달합니다.
+     * 모니터가 없으면 v1.45 호환( video 트랙 누적 2MB )으로 기존 콜백을 호출합니다.
      */
-    private fun maybeNotifyPhoneStable() {
-        if (stableNotified) return
+    private fun onBytesRead(bytesRead: Int) {
         if (source != StreamSource.PHONE) return
+        val mon = stabilityMonitor
+        if (mon != null) {
+            mon.onBytes(track, bytesRead.toLong())
+            return
+        }
+        if (stableNotified) return
         if (track != "video") return
         if (cumulativeBytes < PHONE_STABLE_BYTES) return
         stableNotified = true
@@ -288,6 +294,10 @@ class PhoneRangeDataSource(
         }
     }
 
+    /**
+     * 한 번의 HTTP 청크 요청을 엽니다(200/206 성공 시 true, 416 비첫 청크는 false).
+     * 403 을 포함한 비정상 응답 코드는 [HttpDataSource.InvalidResponseCodeException] 을 던집니다.
+     */
     private fun openChunk(isFirst: Boolean): Boolean {
         val spec = activeSpec ?: throw IOException("NO_DATASPEC")
         if (totalLength != C.LENGTH_UNSET.toLong() && currentPos >= totalLength) return false
@@ -301,12 +311,12 @@ class PhoneRangeDataSource(
         }
         val endPos = currentPos + want - 1L
 
-        var targetUrl = perAttemptUrlOverride ?: stickyAltUrl ?: spec.uri.toString()
+        var targetUrl = perAttemptUrlOverride ?: stickyUrl() ?: spec.uri.toString()
         var redirects = 0
         var dnsTag = "none"
         var dnsMs = 0L
         val reqStartNs = System.nanoTime()
-        if (isFirst) {
+        if (isFirst && !openLogged) {
             val host = try {
                 URL(targetUrl).host.orEmpty()
             } catch (_: Exception) {
@@ -381,7 +391,6 @@ class PhoneRangeDataSource(
                 chunkRemaining = if (cl >= 0L) cl else (endPos - currentPos + 1L)
                 conn = c
                 input = c.inputStream
-                lastGoodUrl = targetUrl
                 if (isFirst) {
                     PlaybackDebugLog.add(
                         "RNG",
@@ -400,7 +409,6 @@ class PhoneRangeDataSource(
                 chunkRemaining = if (cl >= 0L) (cl - currentPos).coerceAtLeast(0L) else C.LENGTH_UNSET.toLong()
                 conn = c
                 input = ins
-                lastGoodUrl = targetUrl
                 if (isFirst) {
                     PlaybackDebugLog.add(
                         "RNG",
@@ -416,7 +424,8 @@ class PhoneRangeDataSource(
             c.disconnect()
             PlaybackDebugLog.add(
                 "RNG",
-                "HTTP_$code $reqInfo pos=$currentPos-$endPos ct=$ct host=${PlaybackDebugLog.hostTagOf(targetUrl)}"
+                "HTTP_$code track=$track itag=${RangeRetryRules.itagOf(targetUrl)} len=$want " +
+                    "pos=$currentPos-$endPos ct=$ct host=${PlaybackDebugLog.hostTagOf(targetUrl)}"
             )
             throw HttpDataSource.InvalidResponseCodeException(code, msg, null, hdrs, spec, ByteArray(0))
         }
@@ -424,61 +433,106 @@ class PhoneRangeDataSource(
     }
 
     /**
-     * v1.45: 다음 청크 403 재시도 사다리.
-     * 첫 시도(현재 청크 크기) → 403 이면 같은 URL 512KB → 같은 URL 256KB → 대체 호스트(있을 때) 순.
-     * 각 시도 결과는 `[RNG] retry403 ... code len host ms ok` 한 줄로 남기고, 최종 실패만 ExoPlayer 로 넘깁니다.
+     * v1.46: openChunk 을 감싸 403 을 내부 복구로 흡수합니다.
+     * - PHONE: 1단계 백오프 재시도 → 2단계 512/256/128KB 축소 → 3단계 URL 재해석(호출당 1회) → 그래도 실패면 마지막 예외.
+     * - SERVER/프록시의 첫 청크 403 은 기존처럼 즉시 예외(proxyFailed 처리 유지). 다음 청크 403 은 축소 사다리만 수행.
      */
-    private fun openNextChunkWith403Retry(): Boolean {
-        try {
-            return openChunk(isFirst = false)
+    private fun openWithRecovery(isFirst: Boolean): Boolean {
+        return try {
+            openChunk(isFirst)
         } catch (e: HttpDataSource.InvalidResponseCodeException) {
             if (e.responseCode != 403) throw e
-            var lastError: Exception = e
-            val primaryUrl = activeSpec?.uri?.toString().orEmpty()
-            val usedUrl = perAttemptUrlOverride ?: stickyAltUrl ?: primaryUrl
-            val failedUrl = lastFinalUrl ?: usedUrl
-            val altCandidate = RangeRetryRules.pickAltUrl(explicitAltUrl, lastGoodUrl, failedUrl)
-            val hasAlt = !altCandidate.isNullOrBlank() && altCandidate != usedUrl
-            var itOpened = false
-            val outcome = RangeRetryRules.run(
-                hasAltUrl = hasAlt,
-                clockMs = { System.nanoTime() / 1_000_000L },
-                attempt = { step ->
-                    perAttemptUrlOverride = if (step.altHost && hasAlt) altCandidate else null
-                    chunkSize = step.chunkSize
-                    val target = perAttemptUrlOverride ?: stickyAltUrl ?: primaryUrl
+            if (source != StreamSource.PHONE && isFirst) throw e
+            recoverOn403(isFirst, e)
+        }
+    }
+
+    /**
+     * 403 복구 파이프라인 실행. 성공하면 true(청크가 열림), 실패하면 마지막 예외를 ExoPlayer 로 던집니다.
+     */
+    private fun recoverOn403(
+        isFirst: Boolean,
+        firstError: HttpDataSource.InvalidResponseCodeException
+    ): Boolean {
+        val primaryUrl = activeSpec?.uri?.toString().orEmpty()
+        val attemptedUrl = perAttemptUrlOverride ?: stickyUrl() ?: primaryUrl
+        val failedUrl = lastFinalUrl ?: attemptedUrl
+        val itag = RangeRetryRules.itagOf(failedUrl)
+        val hooks = recoveryHooks
+        val budget = hooks?.budget
+        // 403 관찰 즉시 phoneStable 해제(활동 콜백). 복구로 이어져도 이번 재생은 stable 아님.
+        hooks?.on403?.invoke(track, itag, currentPos, "first")
+
+        var lastError: Exception = firstError
+        val canResolve = hooks != null && (budget == null || budget.canResolve())
+
+        val outcome = RangeRetryRules.run(
+            videoId = videoId,
+            track = track,
+            pos = currentPos,
+            currentChunkSize = chunkSize,
+            currentUrl = failedUrl,
+            canResolve = canResolve,
+            clockMs = { System.nanoTime() / 1_000_000L },
+            attempt = { step, urlOverride ->
+                // 재해석 단계(resolve)만 새 URL 을 강제 지정하고, 나머지 단계는 현재(sticky) URL 을 씁니다.
+                perAttemptUrlOverride = urlOverride
+                chunkSize = step.chunkSize
+                tryOpenForAttempt(isFirst, step.label) { err ->
+                    lastError = err
+                }
+            },
+            resolve = { req ->
+                val b = budget
+                if (b != null && !b.consumeResolve()) {
+                    RangeRetryRules.ResolveResult(false, ms = 0L, status = "BUDGET")
+                } else {
                     try {
-                        itOpened = openChunk(isFirst = false)
-                        val code = if (itOpened) lastResponseCode else 416
-                        RangeRetryRules.AttemptResult(
-                            ok = itOpened,
-                            code = code,
-                            hostTag = PlaybackDebugLog.hostTagOf(lastGoodUrl ?: lastFinalUrl ?: target)
-                        )
-                    } catch (err: HttpDataSource.InvalidResponseCodeException) {
-                        lastError = err
-                        itOpened = false
-                        RangeRetryRules.AttemptResult(false, err.responseCode, PlaybackDebugLog.hostTagOf(lastFinalUrl ?: target))
-                    } catch (err: IOException) {
-                        lastError = err
-                        itOpened = false
-                        RangeRetryRules.AttemptResult(false, -2, PlaybackDebugLog.hostTagOf(lastFinalUrl ?: target))
+                        hooks?.resolveUrl?.invoke(req) ?: RangeRetryRules.ResolveResult(false, status = "NO_HOOK")
+                    } catch (_: Exception) {
+                        RangeRetryRules.ResolveResult(false, ms = 0L, status = "ERR")
                     }
-                },
-                onAttempt = { a ->
-                    PlaybackDebugLog.add("RNG", RangeRetryRules.attemptLogMessage(a, track, currentPos))
                 }
-            )
-            perAttemptUrlOverride = null
-            if (outcome.ok) {
-                val win = outcome.winningStep
-                if (win != null) {
-                    chunkSize = win.chunkSize
-                    if (win.altHost && !altCandidate.isNullOrBlank()) stickyAltUrl = altCandidate
-                }
-                return itOpened
+            },
+            totalResolv = { budget?.resolveCount() ?: 0 }
+        )
+        perAttemptUrlOverride = null
+        if (outcome.ok) {
+            chunkSize = outcome.winningChunkSize
+            if (!outcome.winningUrl.isNullOrBlank()) {
+                stickyResolvedUrl = outcome.winningUrl
+                recoveryHooks?.putStickyUrl(track, outcome.winningUrl)
             }
-            throw lastError
+            return true
+        }
+        throw lastError
+    }
+
+    /** 한 번의 복구 시도에서 실제로 openChunk 를 열어 결과를 [RangeRetryRules.AttemptResult] 로 돌려줍니다. */
+    private fun tryOpenForAttempt(
+        isFirst: Boolean,
+        stage: String,
+        onError: (Exception) -> Unit
+    ): RangeRetryRules.AttemptResult {
+        val targetUrl = perAttemptUrlOverride ?: stickyUrl() ?: activeSpec?.uri?.toString().orEmpty()
+        return try {
+            val opened = openChunk(isFirst)
+            val code = if (opened) lastResponseCode else 416
+            RangeRetryRules.AttemptResult(
+                ok = opened,
+                code = code,
+                hostTag = PlaybackDebugLog.hostTagOf(lastFinalUrl ?: targetUrl)
+            )
+        } catch (err: HttpDataSource.InvalidResponseCodeException) {
+            onError(err)
+            if (err.responseCode == 403) {
+                val itag = RangeRetryRules.itagOf(lastFinalUrl ?: targetUrl)
+                recoveryHooks?.on403?.invoke(track, itag, currentPos, stage)
+            }
+            RangeRetryRules.AttemptResult(false, err.responseCode, PlaybackDebugLog.hostTagOf(lastFinalUrl ?: targetUrl))
+        } catch (err: IOException) {
+            onError(err)
+            RangeRetryRules.AttemptResult(false, -2, PlaybackDebugLog.hostTagOf(lastFinalUrl ?: targetUrl))
         }
     }
 
@@ -492,7 +546,7 @@ class PhoneRangeDataSource(
         val enabled = RangeRetryRules.PROBE_1M_ENABLED
         if (!enabled) {
             if (track == "video" && !url.contains("/private-proxy?") && id.isNotEmpty() && probe1MDone.add(id)) {
-                PlaybackDebugLog.add("PROBE_1M", "skipped=disabled_v145")
+                PlaybackDebugLog.add("PROBE_1M", "skipped=disabled_v146")
             }
             return
         }

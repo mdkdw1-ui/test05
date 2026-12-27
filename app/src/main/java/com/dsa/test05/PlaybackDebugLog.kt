@@ -14,6 +14,7 @@ import java.util.Locale
  * - 링버퍼 140 → 600건, 한 줄 320 → 600자: 전체 내보내기(.txt 공유·전체 복사)에서 세션 로그를 덜 버립니다.
  * - [buildCoreLog]: 1,500자 이내 핵심 요약 + 핵심 이벤트만 압축한 "핵심 로그 복사"용 문자열.
  * - [exportFileName]: cacheDir/debug_logs/test05-log-<videoId>-<yyyyMMdd-HHmmss>.txt 파일명.
+ * v1.46: 핵심 로그 필터에 [RNG_RESOLVE], [PHONE_RECOVER] 태그 추가(403 재해석·복구 요약).
  */
 object PlaybackDebugLog {
     private const val MAX_ENTRIES = 600
@@ -25,7 +26,8 @@ object PlaybackDebugLog {
     /** v1.44: 핵심 로그에 우선 보존할 이벤트 태그. */
     val CORE_TAGS = listOf(
         "LOAD", "EJS", "ITUBE_EARLY", "PHONE_OK", "APPLY", "PREP",
-        "RNG_OPEN", "RNG", "PROBE_1M", "PHONE_STABLE", "ROUTE", "SRV", "RETRY"
+        "RNG_OPEN", "RNG", "RNG_RESOLVE", "PHONE_RECOVER", "PROBE_1M",
+        "PHONE_STABLE", "ROUTE", "SRV", "RETRY"
     )
 
     private val CORE_403_REGEX = Regex("(?<![0-9])403(?![0-9])")
