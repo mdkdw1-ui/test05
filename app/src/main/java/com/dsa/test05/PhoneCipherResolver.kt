@@ -155,13 +155,18 @@ object PhoneCipherHelper {
             .thenByDescending { it.bitrate }
             .thenBy { it.itag }
 
+    /**
+     * v1.49: [fastStart360] = true 이면 TVHTML5/MWEB 의 암호화(CIPHER_ONLY) `itag=18` progressive 360p 를
+     * HD 미달로 버리지 않고 [StreamSource.PHONE_FAST] fast-start 후보로 채택합니다(HD 가 복호화되면 HD 우선).
+     */
     fun selectAndDecipher(
         body: String,
         videoId: String,
         client: InnerTubeClient,
         preferHeight: Int?,
         elapsedMs: Long,
-        decipher: PhoneCipherDecipher
+        decipher: PhoneCipherDecipher,
+        fastStart360: Boolean = false
     ): PhoneInnerTubeOutcome {
         fun fail(detail: String): PhoneInnerTubeOutcome.Failure =
             PhoneInnerTubeOutcome.Failure(
@@ -190,6 +195,27 @@ object PhoneCipherHelper {
         if (all.isEmpty()) return fail(if (sabrSkipped > 0) "SABR_ALL_$sabrSkipped" else "NO_FMT")
 
         val rawMaxVideoH = all.filter { it.isVideo }.maxOfOrNull { it.height } ?: 0
+        val headers = ServerResolverRules.sanitizeHeaders(
+            mapOf(
+                "User-Agent" to client.userAgent,
+                "Origin" to PhoneInnerTubeResolver.ORIGIN,
+                "Referer" to PhoneInnerTubeResolver.REFERER
+            )
+        )
+
+        // v1.49: fast-start 는 fastStart360 && TVHTML5/MWEB 일 때만 허용합니다.
+        //  - 재생 시작(preferHeight == null): HD 복호화를 먼저 시도하고, HD 가 없거나 복호화 실패일 때만 360p fast-start 로 내려갑니다.
+        //  - 403 복구 재해석(preferHeight == 360): 360p fast-start 후보만 찾습니다(itag=18 이 빠지지 않게).
+        //  - fastStart360 == false 또는 WEB/WEB_CREATOR: 기존 동작(HD 미달 시 LOW_RES)을 그대로 유지합니다.
+        val fastStartAllowed = fastStart360 &&
+            FastStartUpgradeRules.isFastStartClient(client.clientName) &&
+            (preferHeight == null || preferHeight == FastStartUpgradeRules.FAST_START_MAX_HEIGHT)
+
+        if (fastStartAllowed && preferHeight == FastStartUpgradeRules.FAST_START_MAX_HEIGHT) {
+            return fastStartDecipher(all, videoId, client, headers, elapsedMs, decipher)
+                ?: fail("NO_FS_${rawMaxVideoH}")
+        }
+
         val minAllowed = if (preferHeight != null) PhoneInnerTubeResolver.MIN_HD_HEIGHT else MIN_INSTANT_HEIGHT
 
         val adaptiveVideos = all.filter {
@@ -210,6 +236,9 @@ object PhoneCipherHelper {
 
         val allVideos = (adaptiveVideos + progressiveVideos).sortedWith(VIDEO_ORDER)
         if (allVideos.isEmpty()) {
+            if (fastStartAllowed) {
+                fastStartDecipher(all, videoId, client, headers, elapsedMs, decipher)?.let { return it }
+            }
             val suf = if (sabrSkipped > 0) "_S$sabrSkipped" else ""
             return fail("NO_HD_${rawMaxVideoH}$suf")
         }
@@ -221,22 +250,23 @@ object PhoneCipherHelper {
             }
         }
         val autoBest = allVideos.first()
-        val chosenVideo = if (preferHeight != null) {
-            allVideos.firstOrNull { it.height == preferHeight } ?: return fail("NO_PREF")
+        val chosenVideo: CipherFormat
+        if (preferHeight != null) {
+            val match = allVideos.firstOrNull { it.height == preferHeight }
+            if (match == null) {
+                if (fastStartAllowed) {
+                    fastStartDecipher(all, videoId, client, headers, elapsedMs, decipher)?.let { return it }
+                }
+                return fail("NO_PREF")
+            }
+            chosenVideo = match
         } else {
-            autoBest
+            chosenVideo = autoBest
         }
-
-        val headers = ServerResolverRules.sanitizeHeaders(
-            mapOf(
-                "User-Agent" to client.userAgent,
-                "Origin" to PhoneInnerTubeResolver.ORIGIN,
-                "Referer" to PhoneInnerTubeResolver.REFERER
-            )
-        )
 
         val selection: StreamSelection
         val kind: String
+        var fastStart = false
         if (!chosenVideo.isMuxed && audios.isNotEmpty()) {
             val chosenAudio = audios.first()
             val vRes: Pair<String?, String?>
@@ -249,8 +279,18 @@ object PhoneCipherHelper {
                 vRes = resolveFormatUrl(chosenVideo, videoId, decipher)
                 aRes = resolveFormatUrl(chosenAudio, videoId, decipher)
             }
-            if (vRes.second != null) return fail("V_${vRes.second}")
-            if (aRes.second != null) return fail("A_${aRes.second}")
+            if (vRes.second != null) {
+                if (fastStartAllowed) {
+                    fastStartDecipher(all, videoId, client, headers, elapsedMs, decipher)?.let { return it }
+                }
+                return fail("V_${vRes.second}")
+            }
+            if (aRes.second != null) {
+                if (fastStartAllowed) {
+                    fastStartDecipher(all, videoId, client, headers, elapsedMs, decipher)?.let { return it }
+                }
+                return fail("A_${aRes.second}")
+            }
             selection = StreamSelection.Merged(
                 videoUrl = vRes.first!!,
                 audioUrl = aRes.first!!,
@@ -273,9 +313,29 @@ object PhoneCipherHelper {
             )
             kind = PhoneInnerTubeResolver.KIND_MERGED
         } else {
-            val prog = if (chosenVideo.isMuxed) chosenVideo else (progressiveVideos.firstOrNull() ?: return fail("NO_AUD"))
+            val prog = if (chosenVideo.isMuxed) {
+                chosenVideo
+            } else {
+                val fallbackProg = progressiveVideos.firstOrNull()
+                if (fallbackProg == null) {
+                    if (fastStartAllowed) {
+                        fastStartDecipher(all, videoId, client, headers, elapsedMs, decipher)?.let { return it }
+                    }
+                    return fail("NO_AUD")
+                }
+                fallbackProg
+            }
             val pRes = resolveFormatUrl(prog, videoId, decipher)
-            if (pRes.second != null) return fail("P_${pRes.second}")
+            if (pRes.second != null) {
+                if (fastStartAllowed && prog.itag != FastStartUpgradeRules.FAST_START_ITAG) {
+                    fastStartDecipher(all, videoId, client, headers, elapsedMs, decipher)?.let { return it }
+                }
+                return fail("P_${pRes.second}")
+            }
+            // v1.49: 암호화 응답에서 복호화된 itag=18 progressive 360p → PHONE_FAST fast-start.
+            fastStart = fastStartAllowed && FastStartUpgradeRules.isFastStartCandidate(
+                client.clientName, prog.itag, prog.height, PhoneInnerTubeResolver.KIND_PROGRESSIVE
+            )
             selection = StreamSelection.Progressive(
                 url = pRes.first!!,
                 height = prog.height,
@@ -284,12 +344,12 @@ object PhoneCipherHelper {
                 qualities = qualities.values.toList(),
                 autoHeight = autoBest.height,
                 autoLabel = autoBest.qualityLabel.ifBlank { "${autoBest.height}p" },
-                source = StreamSource.PHONE,
+                source = if (fastStart) StreamSource.PHONE_FAST else StreamSource.PHONE,
                 httpHeaders = headers
             )
             PlaybackDebugLog.add(
                 "CIPHER",
-                "client=${client.clientName} kind=prog h=${prog.height} " +
+                "client=${client.clientName} kind=prog h=${prog.height}${if (fastStart) " fs=1" else ""} " +
                     "p=[${PlaybackDebugLog.summarizeUrl(pRes.first)}] " +
                     "pSp=${prog.cipherSp} pS=${prog.cipherS.length}"
             )
@@ -304,7 +364,72 @@ object PhoneCipherHelper {
             qualities = selection.qualities,
             httpHeaders = headers,
             client = client.clientName,
-            elapsedMs = elapsedMs
+            elapsedMs = elapsedMs,
+            fastStart = fastStart
+        )
+    }
+
+    /**
+     * v1.49: 암호화(CIPHER_ONLY) 응답에서 TVHTML5/MWEB 의 `itag=18` progressive 360p 만 골라
+     * 서명·n 파라미터를 복호화하고 [StreamSource.PHONE_FAST] fast-start 결과로 돌려줍니다.
+     * 후보가 없거나 복호화에 실패하면 null(호출부가 기존 실패 처리).
+     */
+    private fun fastStartDecipher(
+        all: List<CipherFormat>,
+        videoId: String,
+        client: InnerTubeClient,
+        headers: Map<String, String>,
+        elapsedMs: Long,
+        decipher: PhoneCipherDecipher
+    ): PhoneInnerTubeOutcome.Success? {
+        if (!FastStartUpgradeRules.isFastStartClient(client.clientName)) return null
+        val fmt = all.filter {
+            it.isVideo && it.isMuxed &&
+                it.itag == FastStartUpgradeRules.FAST_START_ITAG &&
+                it.height in 1..FastStartUpgradeRules.FAST_START_MAX_HEIGHT &&
+                CapturedStreamRules.isSupportedVideoCodec(it.codec)
+        }.sortedWith(VIDEO_ORDER).firstOrNull() ?: return null
+        if (!FastStartUpgradeRules.isFastStartCandidate(
+                client.clientName, fmt.itag, fmt.height, PhoneInnerTubeResolver.KIND_PROGRESSIVE
+            )
+        ) return null
+        val pRes = resolveFormatUrl(fmt, videoId, decipher)
+        if (pRes.second != null) {
+            PlaybackDebugLog.add(
+                "CIPHER",
+                "client=${client.clientName} kind=prog h=${fmt.height} fs=1 d=${CapturedStreamRules.sanitizeToken(pRes.second, 16)}"
+            )
+            return null
+        }
+        val label = fmt.qualityLabel.ifBlank { "${fmt.height}p" }
+        val selection = StreamSelection.Progressive(
+            url = pRes.first!!,
+            height = fmt.height,
+            qualityLabel = label,
+            codec = fmt.codec,
+            qualities = listOf(QualityOption(fmt.height, label)),
+            autoHeight = fmt.height,
+            autoLabel = label,
+            source = StreamSource.PHONE_FAST,
+            httpHeaders = headers
+        )
+        PlaybackDebugLog.add(
+            "CIPHER",
+            "client=${client.clientName} kind=prog h=${fmt.height} fs=1 " +
+                "p=[${PlaybackDebugLog.summarizeUrl(pRes.first)}] " +
+                "pSp=${fmt.cipherSp} pS=${fmt.cipherS.length}"
+        )
+        return PhoneInnerTubeOutcome.Success(
+            selection = selection,
+            height = fmt.height,
+            qualityLabel = label,
+            kind = PhoneInnerTubeResolver.KIND_PROGRESSIVE,
+            qualities = selection.qualities,
+            httpHeaders = headers,
+            client = client.clientName,
+            elapsedMs = elapsedMs,
+            progressive = selection,
+            fastStart = true
         )
     }
 

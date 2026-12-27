@@ -353,7 +353,8 @@ object PhoneInnerTubeResolver {
                 (failure.status == STATUS_CIPHER_ONLY || failure.status == STATUS_LOW_RES_ONLY)
             ) {
                 val solved = PhoneCipherHelper.selectAndDecipher(
-                    fetched.second!!, id, client, preferHeight, elapsed(startMs, clock()), decipher
+                    fetched.second!!, id, client, preferHeight, elapsed(startMs, clock()), decipher,
+                    fastStart360 = fastStart360
                 )
                 if (solved is PhoneInnerTubeOutcome.Success) return solved
             }
@@ -463,17 +464,21 @@ object PhoneInnerTubeResolver {
                     )
                     val solved = try {
                         PhoneCipherHelper.selectAndDecipher(
-                            body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher
+                            body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher,
+                            fastStart360 = fastStart360
                         )
                     } catch (_: Exception) {
                         null
                     }
+                    // v1.49: fastStart360 이면 암호화 응답에서 복호화한 TVHTML5/MWEB itag=18 360p(PHONE_FAST)를
+                    // HD 와 마찬가지로 즉시 채택합니다(서버 warm 은 병렬로 계속되어 720p 도착 시 업그레이드).
                     if (solved is PhoneInnerTubeOutcome.Success &&
-                        (preferHeight != null || solved.height >= MIN_HD_HEIGHT)
+                        (preferHeight != null || solved.fastStart || solved.height >= MIN_HD_HEIGHT)
                     ) {
+                        val fsTag = if (solved.fastStart) " fs=1" else ""
                         PlaybackDebugLog.add(
                             "ITUBE_EARLY",
-                            "c=${client.clientName} ok h=${solved.height} ms=${elapsed(startMs, clock())}"
+                            "c=${client.clientName} ok h=${solved.height}$fsTag ms=${elapsed(startMs, clock())}"
                         )
                         return solved.copy(elapsedMs = elapsed(startMs, clock()))
                     }
