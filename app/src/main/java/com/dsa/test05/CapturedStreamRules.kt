@@ -7,8 +7,12 @@ import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
 
-/** 스트림 출처: Stage 1 평문 URL 직접 재생 vs Stage 2 가로채기(HD) vs 서버 yt-dlp vs 폰 직접 인증 InnerTube. */
-enum class StreamSource { DIRECT, CAPTURED, SERVER, PHONE }
+/**
+ * 스트림 출처: Stage 1 평문 URL 직접 재생 vs Stage 2 가로채기(HD) vs 서버 yt-dlp vs 폰 직접 인증 InnerTube.
+ * v1.48: PHONE_FAST 는 TVHTML5/MWEB 360p(itag=18) progressive 로 즉시 재생을 시작하고
+ *        뒤에서 서버 HD(720p+)가 도착하면 현재 위치를 유지한 채 교체 대기하는 임시 출처입니다.
+ */
+enum class StreamSource { DIRECT, CAPTURED, SERVER, PHONE, PHONE_FAST }
 
 /** Stage 1 의 streamingData 에서 뽑은 itag 메타데이터(Stage 2 후보 교차 매칭용). */
 data class StreamMeta(

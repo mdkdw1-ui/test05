@@ -56,7 +56,12 @@ sealed class PhoneInnerTubeOutcome {
          * TV 단일 MP4 우선 모드용 보조 후보: 같은 응답에 평문 progressive(영상+오디오 한 파일)가 있으면
          * 그 선택을 담습니다. 폰 재생 선택([selection])과 [kind]/[height] 는 그대로 유지됩니다.
          */
-        val progressive: StreamSelection.Progressive? = null
+        val progressive: StreamSelection.Progressive? = null,
+        /**
+         * v1.48: TVHTML5/MWEB 360p(itag=18) progressive 임시 빠른 시작 결과.
+         * [selection] 의 source 는 [StreamSource.PHONE_FAST] 이며, 뒤에서 서버 HD 로 업그레이드합니다.
+         */
+        val fastStart: Boolean = false
     ) : PhoneInnerTubeOutcome() {
         override val status: String get() = PhoneInnerTubeResolver.STATUS_OK
 
@@ -119,6 +124,9 @@ object PhoneInnerTubeResolver {
 
     /** 이 아래(360p 등) 화질만 평문이면 채택하지 않고 기존 경로로 내려갑니다. */
     const val MIN_HD_HEIGHT = 720
+    /** v1.48: fast-start 로 허용하는 최대 높이(360p)와 전용 progressive itag(18). */
+    const val FAST_START_MAX_HEIGHT = FastStartUpgradeRules.FAST_START_MAX_HEIGHT
+    const val FAST_START_ITAG = FastStartUpgradeRules.FAST_START_ITAG
     /** 최대 4K(2160p) 상한. */
     const val MAX_HEIGHT_CAP = 2160
 
@@ -299,7 +307,13 @@ object PhoneInnerTubeResolver {
         parallel: Boolean = (fetcher === UrlConnectionPhoneInnerTubePoster),
         decipher: PhoneCipherDecipher? = null,
         /** v1.47: 이미 써 본(스트림 403을 낸) 클라이언트를 재해석에서 제외합니다. */
-        excludeClients: Set<String> = emptySet()
+        excludeClients: Set<String> = emptySet(),
+        /**
+         * v1.48: TVHTML5/MWEB 의 itag=18 360p progressive 를 HD 미달로 버리지 않고
+         * 임시 빠른 시작([PhoneInnerTubeOutcome.Success.fastStart]) 후보로 채택합니다.
+         * 기본 false(기존 호출·테스트 동작 유지). 앱 재생 시작 경로는 true 로 호출합니다.
+         */
+        fastStart360: Boolean = false
     ): PhoneInnerTubeOutcome {
         val startMs = clock()
         val id = videoId.trim()
@@ -313,7 +327,9 @@ object PhoneInnerTubeResolver {
         }
         val candidates = candidateClients(excludeClients)
         if (parallel && candidates.size > 1) {
-            return resolveParallel(id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, decipher, candidates)
+            return resolveParallel(
+                id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, decipher, candidates, fastStart360
+            )
         }
 
         var lastFailure: PhoneInnerTubeOutcome.Failure? = null
@@ -326,7 +342,10 @@ object PhoneInnerTubeResolver {
                     client = client.clientName
                 )
             }
-            val fetched = fetchSingleClient(client, id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, null)
+            val fetched = fetchSingleClient(
+                client, id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, null,
+                allowFastStart360 = fastStart360
+            )
             val outcome = fetched.first
             if (outcome is PhoneInnerTubeOutcome.Success) return outcome
             val failure = outcome as PhoneInnerTubeOutcome.Failure
@@ -354,7 +373,8 @@ object PhoneInnerTubeResolver {
         clock: () -> Long,
         startMs: Long,
         decipher: PhoneCipherDecipher?,
-        candidates: List<InnerTubeClient>
+        candidates: List<InnerTubeClient>,
+        fastStart360: Boolean = false
     ): PhoneInnerTubeOutcome {
         val n = candidates.size
         val results = arrayOfNulls<Pair<PhoneInnerTubeOutcome, String?>>(n)
@@ -384,7 +404,8 @@ object PhoneInnerTubeResolver {
                         } else {
                             fetchSingleClient(
                                 client, videoId, cookie, sapisid, preferHeight, nowSec,
-                                fetcher, clock, startMs, remaining, null, stsProvider
+                                fetcher, clock, startMs, remaining, null, stsProvider,
+                                allowFastStart360 = fastStart360
                             )
                         }
                     } catch (_: Exception) {
@@ -520,7 +541,8 @@ object PhoneInnerTubeResolver {
         startMs: Long,
         remainingMs: Long,
         cipherCandidates: ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>?,
-        signatureTimestampProvider: () -> Int? = { null }
+        signatureTimestampProvider: () -> Int? = { null },
+        allowFastStart360: Boolean = false
     ): Pair<PhoneInnerTubeOutcome, String?> {
         val connectTimeout = minOf(CONNECT_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
         val readTimeout = minOf(READ_TIMEOUT_MS.toLong(), remainingMs).toInt().coerceAtLeast(1)
@@ -553,7 +575,7 @@ object PhoneInnerTubeResolver {
                 client = client.clientName
             ) to null
         }
-        val outcome = evaluateResponse(result.body, preferHeight, elapsedNow, client)
+        val outcome = evaluateResponse(result.body, preferHeight, elapsedNow, client, allowFastStart360)
         val stsTag = if (wantsSts) (signatureTimestamp ?: 0).toString() else "na"
         PlaybackDebugLog.add("ITUBE", "c=${client.clientName} http=${result.statusCode} sts=$stsTag st=${outcome.status} ms=$elapsedNow d=${(outcome as? PhoneInnerTubeOutcome.Failure)?.detail.orEmpty().ifBlank { "na" }}")
         if (outcome is PhoneInnerTubeOutcome.Failure &&
@@ -569,12 +591,14 @@ object PhoneInnerTubeResolver {
     /**
      * InnerTube player 응답(200 OK 본문)을 해석합니다(순수 로직).
      * 기존 [StreamSelector.select] 를 재사용해 평문 URL 만 고르고, 720p 미만은 버립니다.
+     * v1.48: [allowFastStart360] 이면 TVHTML5/MWEB 의 itag=18 360p progressive 만 fast-start 로 허용합니다.
      */
     fun evaluateResponse(
         body: String?,
         preferHeight: Int?,
         elapsedMs: Long,
-        client: InnerTubeClient
+        client: InnerTubeClient,
+        allowFastStart360: Boolean = false
     ): PhoneInnerTubeOutcome {
         if (body.isNullOrBlank()) {
             return PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsedMs, 200, client.clientName, "EMPTY_BODY")
@@ -628,7 +652,22 @@ object PhoneInnerTubeResolver {
             chosen = cappedSel
         }
 
+        // 재생 헤더에는 안전한 3종만: User-Agent / Origin / Referer (Cookie·Authorization 없음).
+        val headers = ServerResolverRules.sanitizeHeaders(
+            mapOf(
+                "User-Agent" to client.userAgent,
+                "Origin" to ORIGIN,
+                "Referer" to REFERER
+            )
+        )
+
         if (preferHeight != null) {
+            // v1.48: 360p fast-start 재해석·화질 선택(360) — TVHTML5/MWEB 의 itag=18 progressive 만 허용합니다.
+            if (preferHeight == FAST_START_MAX_HEIGHT && allowFastStart360) {
+                val fast = fastStartSelection(body, client, headers)
+                    ?: return PhoneInnerTubeOutcome.Failure(STATUS_LOW_RES_ONLY, elapsedMs, 200, client.clientName)
+                return fastStartSuccess(fast, client, elapsedMs)
+            }
             if (preferHeight < MIN_HD_HEIGHT || preferHeight > MAX_HEIGHT_CAP) {
                 return PhoneInnerTubeOutcome.Failure(STATUS_LOW_RES_ONLY, elapsedMs, 200, client.clientName)
             }
@@ -640,17 +679,14 @@ object PhoneInnerTubeResolver {
         }
 
         if (chosen.height < MIN_HD_HEIGHT) {
+            // v1.48: TVHTML5/MWEB 360p(itag=18) progressive 는 HD 미달로 버리지 않고 임시 빠른 시작으로 채택합니다.
+            if (allowFastStart360) {
+                val fast = fastStartSelection(body, client, headers)
+                if (fast != null) return fastStartSuccess(fast, client, elapsedMs)
+            }
             return PhoneInnerTubeOutcome.Failure(STATUS_LOW_RES_ONLY, elapsedMs, 200, client.clientName)
         }
 
-        // 재생 헤더에는 안전한 3종만: User-Agent / Origin / Referer (Cookie·Authorization 없음).
-        val headers = ServerResolverRules.sanitizeHeaders(
-            mapOf(
-                "User-Agent" to client.userAgent,
-                "Origin" to ORIGIN,
-                "Referer" to REFERER
-            )
-        )
         val selection = withPhoneSource(chosen, headers)
         val kind = if (selection is StreamSelection.Merged) KIND_MERGED else KIND_PROGRESSIVE
         // 폰 재생 선택은 그대로 두고, TV용 단일 MP4(progressive) 후보만 보조로 함께 담습니다.
@@ -669,6 +705,40 @@ object PhoneInnerTubeResolver {
             progressive = progressive
         )
     }
+
+    /**
+     * v1.48: TVHTML5/MWEB 응답에 평문 `itag=18` progressive 360p 가 있으면 [StreamSource.PHONE_FAST] 후보로 돌려줍니다.
+     * 다른 클라이언트(WEB/WEB_CREATOR)나 다른 itag/해상도는 fast-start 로 채택하지 않습니다.
+     */
+    private fun fastStartSelection(
+        body: String,
+        client: InnerTubeClient,
+        headers: Map<String, String>
+    ): StreamSelection.Progressive? {
+        if (!FastStartUpgradeRules.isFastStartClient(client.clientName)) return null
+        val prog = StreamSelector.selectProgressiveByItag(body, FAST_START_ITAG, FAST_START_MAX_HEIGHT) ?: return null
+        if (!FastStartUpgradeRules.isFastStartCandidate(client.clientName, FAST_START_ITAG, prog.height, KIND_PROGRESSIVE)) {
+            return null
+        }
+        return prog.copy(source = StreamSource.PHONE_FAST, httpHeaders = headers)
+    }
+
+    private fun fastStartSuccess(
+        progressive: StreamSelection.Progressive,
+        client: InnerTubeClient,
+        elapsedMs: Long
+    ): PhoneInnerTubeOutcome.Success = PhoneInnerTubeOutcome.Success(
+        selection = progressive,
+        height = progressive.height,
+        qualityLabel = progressive.qualityLabel,
+        kind = KIND_PROGRESSIVE,
+        qualities = progressive.qualities,
+        httpHeaders = progressive.httpHeaders,
+        client = client.clientName,
+        elapsedMs = elapsedMs,
+        progressive = progressive,
+        fastStart = true
+    )
 
     private fun withPhoneSource(
         selection: StreamSelection,

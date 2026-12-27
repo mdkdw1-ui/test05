@@ -34,6 +34,8 @@ import java.util.concurrent.ConcurrentHashMap
  *   재해석은 `[RNG_RESOLVE] ... newHost= newSig= ms= ok=`, 결과는 `[PHONE_RECOVER] ...` 한 줄.
  * - v1.46: phoneStable 은 activity 가 넘긴 [PhoneStabilityMonitor] 가 audio 포함 전체 2MB + READY 후 3초
  *   무사고를 모두 만족할 때만 참이 되고, 403 이 나면 즉시 해제됩니다.
+ * - v1.48: [StreamSource.PHONE_FAST](360p itag=18 즉시 재생)도 PHONE 과 같은 청크·403 복구 사다리를 씁니다.
+ *   단, phoneStable 판정(2MB+3초)은 PHONE HD 스트림에만 적용합니다(PHONE_FAST 는 판정하지 않음).
  */
 class PhoneRangeDataSource(
     private val userAgent: String,
@@ -140,6 +142,10 @@ class PhoneRangeDataSource(
     /** pos=0 첫 256KB 청크를 아직 마치지 않았는지(끝나면 defaultChunkSize 로 전환). */
     private var pos0FirstChunk = false
 
+    /** v1.48: PHONE(HD) 과 PHONE_FAST(360p fast-start) 모두 폰 직접 스트림이라 같은 청크·복구 규칙을 씁니다. */
+    private val isPhoneSource: Boolean
+        get() = source == StreamSource.PHONE || source == StreamSource.PHONE_FAST
+
     override fun open(dataSpec: DataSpec): Long {
         activeSpec = dataSpec
         activeUri = dataSpec.uri
@@ -148,7 +154,7 @@ class PhoneRangeDataSource(
         remainingRequested = dataSpec.length
         totalLength = C.LENGTH_UNSET.toLong()
         chunkRemaining = C.LENGTH_UNSET.toLong()
-        defaultChunkSize = if (source == StreamSource.PHONE) PHONE_CHUNK_SIZE else SERVER_CHUNK_SIZE
+        defaultChunkSize = if (isPhoneSource) PHONE_CHUNK_SIZE else SERVER_CHUNK_SIZE
         chunkSize = if (currentPos == 0L) INITIAL_POS0_CHUNK_SIZE else defaultChunkSize
         chunkOpenMs = System.currentTimeMillis()
         chunkBytes = 0L
@@ -455,7 +461,7 @@ class PhoneRangeDataSource(
             openChunk(isFirst)
         } catch (e: HttpDataSource.InvalidResponseCodeException) {
             if (e.responseCode != 403) throw e
-            if (source != StreamSource.PHONE && isFirst) throw e
+            if (!isPhoneSource && isFirst) throw e
             recoverOn403(isFirst, e)
         }
     }

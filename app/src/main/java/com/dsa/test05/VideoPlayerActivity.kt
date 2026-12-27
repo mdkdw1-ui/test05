@@ -118,6 +118,12 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var preferHeight: Int? = null
     /** v1.47: 현재 PHONE 선택을 해석한 InnerTube 클라이언트(로그 `c=`·재해석 제외용). */
     private var currentPhoneClient: String = ""
+    /** v1.48: 영상 로드 세대 — 늦게 도착한 360p→720p 업그레이드를 무시하기 위한 값(loadCurrentVideo 마다 +1). */
+    private var loadGeneration = 0
+    /** v1.48: 360p fast-start 재생 중 720p 업그레이드 대기 여부(화질 배지 `360p → 720p 준비 중…` 표시용). */
+    private var fastStartUpgradePending = false
+    /** v1.48: fast-start 재생 시작 시각(업그레이드 ms 계측용). */
+    private var fastStartStartedAtMs = 0L
 
     // Stage 2(HD 스트림 가로채기) 상태
     private val captureLock = Any()
@@ -178,6 +184,8 @@ class VideoPlayerActivity : AppCompatActivity() {
     @Volatile private var bgSrvOutcome: ServerResolveOutcome.Success? = null
     @Volatile private var bgSrvInFlightId = ""
     @Volatile private var bgSrvWaiting = false
+    /** v1.48: warm 요청을 시작한 로드 세대 — 다른 세대의 늦은 warm 결과를 현재 재생에 적용하지 않습니다. */
+    @Volatile private var bgSrvGen = -1
 
     // 다음 영상 프리페치 상태(백그라운드에서 다음 영상 1개를 미리 해석해 인메모리 캐시에 저장)
     private val prefetchLock = Any()
@@ -496,7 +504,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                 }
                 val errTag = if (httpCode > 0) "${code}_$httpCode" else code
                 diagnostics = diagnostics.copy(status = "PLAYER_ERROR", error = errTag)
-                val metaPart = if (sel?.source == StreamSource.PHONE) EjsWebViewCipherDecipher.lastMetaSummary() else ""
+                val metaPart = if (sel?.source == StreamSource.PHONE || sel?.source == StreamSource.PHONE_FAST) EjsWebViewCipherDecipher.lastMetaSummary() else ""
                 PlaybackDebugLog.add(
                     "EXO_ERR",
                     "src=${sel?.source} code=$code http=$httpCode track=$failTrack noCookie=$phoneForceNoCookie " +
@@ -513,48 +521,62 @@ class VideoPlayerActivity : AppCompatActivity() {
                         run403ProbeAsync(probeUri, failTrack, readYouTubeCookieHeader(), sel.httpHeaders)
                     }
                 }
-                if (sel != null && sel.source == StreamSource.PHONE && !phonePlaybackFailed) {
+                if (sel != null && (sel.source == StreamSource.PHONE || sel.source == StreamSource.PHONE_FAST) && !phonePlaybackFailed) {
+                    val isFastStart = sel.source == StreamSource.PHONE_FAST
                     // v1.43: 탐색(seek)·후반부 PHONE 403 → phoneStable 즉시 해제 후 SERVER 전환(쿠키 토글/새 STS 재시도 생략)
                     val routeCache = PlaybackRouteCacheProvider.get(this@VideoPlayerActivity)
                     val posBeyond = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
-                    val beyondIntro = startupMeasured || firstReadyForLoad || pendingStartMs > 0L || posBeyond > 15_000L
-                    if (httpCode == 403 && beyondIntro && routeCache.isPhoneStable(routeNetKey, currentVideoId)) {
-                        routeCache.releasePhoneStable(routeNetKey, currentVideoId)
-                        PlaybackDebugLog.add("ROUTE", "phone_stable_release id=$currentVideoId reason=phone403 pos=$posBeyond")
-                        phoneTriedCookieToggle = true
-                        phoneTriedFreshSts = true
-                    }
                     val hasServerFb = ServerResolverRules.isActive(ServerResolverStore(this@VideoPlayerActivity).load())
-                    if (httpCode == 403 && !phoneTriedCookieToggle && !hasServerFb) {
-                        phoneTriedCookieToggle = true
-                        phoneForceNoCookie = !phoneForceNoCookie
-                        val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
-                        PlaybackDebugLog.add("RETRY", "phone_cookie_toggle noCookie=$phoneForceNoCookie")
-                        applySelection(sel, pos.coerceAtLeast(0L), announceResume = false, showLoading = true)
-                        return
-                    }
-                    if (httpCode == 403 && !phoneTriedFreshSts && !hasServerFb) {
-                        phoneTriedFreshSts = true
-                        StreamPrefetchCache.invalidate(currentVideoId)
-                        EjsWebViewCipherDecipher.forceRefreshMeta()
-                        val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
-                        if (pos > pendingStartMs) pendingStartMs = pos
-                        currentSelection = null
-                        PlaybackDebugLog.add("RETRY", "phone_fresh_sts")
-                        val retryCfg = ServerResolverStore(this@VideoPlayerActivity).load()
-                        startPhoneInnerTube(
-                            serverConfig = retryCfg,
-                            videoId = currentVideoId,
-                            preferHeight = null,
-                            keepPos = pendingStartMs,
-                            restorePlay = true,
-                            qualitySwitch = false
-                        )
-                        return
+                    if (!isFastStart) {
+                        val beyondIntro = startupMeasured || firstReadyForLoad || pendingStartMs > 0L || posBeyond > 15_000L
+                        if (httpCode == 403 && beyondIntro && routeCache.isPhoneStable(routeNetKey, currentVideoId)) {
+                            routeCache.releasePhoneStable(routeNetKey, currentVideoId)
+                            PlaybackDebugLog.add("ROUTE", "phone_stable_release id=$currentVideoId reason=phone403 pos=$posBeyond")
+                            phoneTriedCookieToggle = true
+                            phoneTriedFreshSts = true
+                        }
+                        if (httpCode == 403 && !phoneTriedCookieToggle && !hasServerFb) {
+                            phoneTriedCookieToggle = true
+                            phoneForceNoCookie = !phoneForceNoCookie
+                            val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                            PlaybackDebugLog.add("RETRY", "phone_cookie_toggle noCookie=$phoneForceNoCookie")
+                            applySelection(sel, pos.coerceAtLeast(0L), announceResume = false, showLoading = true)
+                            return
+                        }
+                        if (httpCode == 403 && !phoneTriedFreshSts && !hasServerFb) {
+                            phoneTriedFreshSts = true
+                            StreamPrefetchCache.invalidate(currentVideoId)
+                            EjsWebViewCipherDecipher.forceRefreshMeta()
+                            val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
+                            if (pos > pendingStartMs) pendingStartMs = pos
+                            currentSelection = null
+                            PlaybackDebugLog.add("RETRY", "phone_fresh_sts")
+                            val retryCfg = ServerResolverStore(this@VideoPlayerActivity).load()
+                            startPhoneInnerTube(
+                                serverConfig = retryCfg,
+                                videoId = currentVideoId,
+                                preferHeight = null,
+                                keepPos = pendingStartMs,
+                                restorePlay = true,
+                                qualitySwitch = false
+                            )
+                            return
+                        }
                     }
                     // 폰에서 직접 인증해 받은 스트림이 403/오류로 막히면 캐시를 지우고
                     // 기존 서버 Stage 0 → Stage 1 → Stage 2 → 웹 폴백 순서로 한 번 내려갑니다.
                     phonePlaybackFailed = true
+                    if (isFastStart) {
+                        // v1.48: 360p fast-start 403 폴백 — 내부 복구(재시도·축소·MWEB 회전 재해석)가 모두 끝난 뒤의 최종 폴백입니다.
+                        fastStartUpgradePending = false
+                        PlaybackDebugLog.add(
+                            "PHONE_FAST",
+                            FastStartUpgradeRules.fastStartFailLogMessage(
+                                currentVideoId, currentPhoneClient, sel.height, httpCode,
+                                if (hasServerFb) "server" else "web", posBeyond
+                            )
+                        )
+                    }
                     StreamPrefetchCache.invalidate(currentVideoId)
                     val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
                     if (pos > pendingStartMs) pendingStartMs = pos
@@ -896,6 +918,10 @@ class VideoPlayerActivity : AppCompatActivity() {
         phoneTriedFreshSts = false
         // v1.46: 영상(또는 수동 다시 시도)마다 URL 재해석 예산을 새로 엽니다.
         phoneRecoveryBudget = null
+        // v1.48: 영상이 바뀌거나 다시 로드되면 이전에 떠 있던 360p→720p 업그레이드를 무시합니다.
+        loadGeneration += 1
+        fastStartUpgradePending = false
+        fastStartStartedAtMs = 0L
         PlaybackDebugLog.add("LOAD", "id=$currentVideoId")
         lastPhoneErrorDetail = ""
         cancelBgUpgrade()
@@ -1040,8 +1066,15 @@ class VideoPlayerActivity : AppCompatActivity() {
             return
         }
         Thread({
+            // v1.48: 재생 시작(preferHeight=null)과 360 화질 선택에서는 TVHTML5/MWEB 360p(itag=18)를
+            // HD 미달로 버리지 않고 즉시 재생(fast-start) 후보로 허용합니다. 720p 이상 화질 선택은 기존 HD 경로만 씁니다.
+            val allowFastStart = preferHeight == null || preferHeight <= FastStartUpgradeRules.FAST_START_MAX_HEIGHT
             val outcome = try {
-                PhoneInnerTubeResolver.resolve(videoId, cookie, preferHeight = preferHeight, decipher = EjsWebViewCipherDecipher)
+                PhoneInnerTubeResolver.resolve(
+                    videoId, cookie, preferHeight = preferHeight,
+                    decipher = EjsWebViewCipherDecipher,
+                    fastStart360 = allowFastStart
+                )
             } catch (_: Exception) {
                 PhoneInnerTubeOutcome.Failure(PhoneInnerTubeResolver.STATUS_ERROR, 0L)
             }
@@ -1073,6 +1106,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         when (outcome) {
             is PhoneInnerTubeOutcome.Success -> {
                 val selection = outcome.selection
+                val isFastStart = outcome.fastStart
                 diagnostics = diagnostics.copy(
                     stage = "-1",
                     status = PhoneInnerTubeResolver.STATUS_OK,
@@ -1080,9 +1114,18 @@ class VideoPlayerActivity : AppCompatActivity() {
                     maxAvailHeight = outcome.qualities.maxOfOrNull { it.height } ?: outcome.height,
                     phoneIT = diag
                 )
-                PlaybackDebugLog.add("PHONE_OK", "id=$currentVideoId diag=$diag client=${outcome.client} ${EjsWebViewCipherDecipher.lastMetaSummary()}")
-                if (!qualitySwitch && preferHeight == null && outcome.height >= PhoneInnerTubeResolver.MIN_HD_HEIGHT) {
+                if (isFastStart) {
+                    // v1.48: 360p itag=18 즉시 재생 채택 로그(핵심 로그 태그).
+                    PlaybackDebugLog.add(
+                        "PHONE_FAST",
+                        FastStartUpgradeRules.fastStartLogMessage(currentVideoId, outcome.client, outcome.height, outcome.elapsedMs)
+                    )
+                } else {
+                    PlaybackDebugLog.add("PHONE_OK", "id=$currentVideoId diag=$diag client=${outcome.client} ${EjsWebViewCipherDecipher.lastMetaSummary()}")
+                }
+                if (!isFastStart && !qualitySwitch && preferHeight == null && outcome.height >= PhoneInnerTubeResolver.MIN_HD_HEIGHT) {
                     // HD 성공 결과만 인메모리 캐시에 저장해 뒤로 가기·재시청을 즉시 HD 재생으로 만듭니다.
+                    // (360p fast-start 는 캐시하지 않습니다 — 다음 로드에서도 720p 업그레이드를 시도합니다.)
                     StreamPrefetchCache.put(
                         currentVideoId,
                         ServerResolverRules.DEFAULT_MAX_HEIGHT,
@@ -1093,7 +1136,24 @@ class VideoPlayerActivity : AppCompatActivity() {
                 if (qualitySwitch) {
                     applySelection(selection, keepPos, announceResume = false, phoneClient = outcome.client)
                     player?.playWhenReady = restorePlay
+                    if (isFastStart) {
+                        fastStartStartedAtMs = SystemClock.elapsedRealtime()
+                        fastStartUpgradePending = ServerResolverRules.isActive(serverConfig) &&
+                            !isSrv403Skipped(currentVideoId) &&
+                            !PlaybackRouteCacheProvider.get(this@VideoPlayerActivity).isSrvProxyFailed(routeNetKey, currentVideoId)
+                        ensureFastStartUpgrade(serverConfig, currentVideoId)
+                        currentSelection?.let { updateQualityChip(it) }
+                    }
                     toast("화질 변경 · ${selection.qualityLabel} (폰 직접 인증)")
+                } else if (isFastStart) {
+                    // v1.48: TVHTML5/MWEB 360p 로 즉시 재생 시작 → 뒤에서 서버 HD(720p+) 도착 시 자동 업그레이드.
+                    fastStartStartedAtMs = SystemClock.elapsedRealtime()
+                    fastStartUpgradePending = ServerResolverRules.isActive(serverConfig) &&
+                        !isSrv403Skipped(currentVideoId) &&
+                        !PlaybackRouteCacheProvider.get(this@VideoPlayerActivity).isSrvProxyFailed(routeNetKey, currentVideoId)
+                    applySelection(selection, keepPos, announceResume = true, phoneClient = outcome.client)
+                    ensureFastStartUpgrade(serverConfig, currentVideoId)
+                    currentSelection?.let { updateQualityChip(it) }
                 } else {
                     applySelection(selection, keepPos, announceResume = true, phoneClient = outcome.client)
                     if (outcome.height < PhoneInnerTubeResolver.MIN_HD_HEIGHT && ServerResolverRules.isActive(serverConfig)) {
@@ -1157,6 +1217,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         }
         bgUpgradeToken++
         val token = bgUpgradeToken
+        val gen = loadGeneration
         bgUpgradeVideoId = videoId
         val maxHeight = ServerResolverRules.DEFAULT_MAX_HEIGHT
         Thread({
@@ -1168,8 +1229,13 @@ class VideoPlayerActivity : AppCompatActivity() {
             if (outcome !is ServerResolveOutcome.Success) return@Thread
             StreamPrefetchCache.put(videoId, maxHeight, outcome, System.currentTimeMillis())
             handler.post {
-                if (destroyed || token != bgUpgradeToken || bgUpgradeVideoId != currentVideoId) return@post
+                if (destroyed || token != bgUpgradeToken || bgUpgradeVideoId != currentVideoId || gen != loadGeneration) return@post
                 val cur = currentSelection ?: return@post
+                if (cur.source == StreamSource.PHONE_FAST) {
+                    // v1.48: 360p fast-start → 도착한 서버 HD 로 위치·재생 상태 유지 업그레이드.
+                    tryUpgradeToServer(outcome, videoId, gen, maxHeight, upgradeElapsedMs())
+                    return@post
+                }
                 if (cur.source != StreamSource.PHONE || outcome.height <= cur.height) return@post
                 val keepPos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
                 val wasPlaying = try { player?.playWhenReady ?: true } catch (_: Exception) { true }
@@ -1181,6 +1247,112 @@ class VideoPlayerActivity : AppCompatActivity() {
                 toast("고화질(${outcome.qualityLabel})로 전환했습니다")
             }
         }, "bg-hd-upgrade").start()
+    }
+
+    /** v1.48: fast-start 360p 재생 시작 이후 경과 ms(업그레이드 `[UPGRADE] ... ms=`). */
+    private fun upgradeElapsedMs(): Long =
+        if (fastStartStartedAtMs > 0L) (SystemClock.elapsedRealtime() - fastStartStartedAtMs).coerceAtLeast(0L) else 0L
+
+    /**
+     * v1.48: fast-start 360p 재생이 시작된 직후, 서버 HD 업그레이드가 예약돼 있는지 확인합니다.
+     * - warm 이 이미 진행 중이면 warm_done 핸들러가 tryUpgradeToServer 로 이어받습니다.
+     * - warm 이 phoneStable 등으로 건너뛰어졌으면 지금 백그라운드 업그레이드를 시작합니다.
+     * - 서버 미설정·403 스킵·proxy 실패면 업그레이드 대기를 해제합니다.
+     */
+    private fun ensureFastStartUpgrade(config: ServerResolverConfig, videoId: String) {
+        if (destroyed || !ServerResolverRules.isActive(config)) {
+            fastStartUpgradePending = false
+            return
+        }
+        if (isSrv403Skipped(videoId) || PlaybackRouteCacheProvider.get(this).isSrvProxyFailed(routeNetKey, videoId)) {
+            fastStartUpgradePending = false
+            return
+        }
+        if (bgSrvInFlightId == videoId && bgSrvGen == loadGeneration) {
+            fastStartUpgradePending = true
+            return
+        }
+        if (bgSrvVideoId == videoId && bgSrvGen == loadGeneration) {
+            val ready = bgSrvOutcome
+            if (ready != null) {
+                fastStartUpgradePending = true
+                tryUpgradeToServer(ready, videoId, loadGeneration, ServerResolverRules.DEFAULT_MAX_HEIGHT, upgradeElapsedMs())
+            } else {
+                // 이미 warm 을 시도했고 실패한 경우 — 같은 영상에 서버 요청을 중복으로 다시 보내지 않습니다.
+                fastStartUpgradePending = false
+            }
+            return
+        }
+        // warm 이 phoneStable 등으로 건너뛰어졌거나 이전 세대 것이라면 지금 백그라운드 업그레이드를 시작합니다.
+        fastStartUpgradePending = true
+        startBgHdUpgrade(config, videoId)
+    }
+
+    /**
+     * v1.48: 360p fast-start 재생 중 서버 HD(warm_done 등)가 도착했을 때의 업그레이드 판단·적용.
+     * - 영상/세대가 바뀌었거나, 이미 HD 이거나, 사용자가 일시정지·종료했으면 무시합니다.
+     * - 적용 시 현재 재생 위치(posMs)와 재생 의사(keepPlaying)를 그대로 보존하고
+     *   `[UPGRADE] 360->720 posMs=.. ms=..` 로그를 남깁니다(핵심 로그 태그).
+     */
+    private fun tryUpgradeToServer(
+        outcome: ServerResolveOutcome.Success,
+        videoId: String,
+        generation: Int,
+        maxHeight: Int,
+        elapsedMs: Long
+    ) {
+        if (destroyed || currentVideoId != videoId) return
+        val sel = currentSelection ?: return
+        val p = player ?: return
+        val ended = try { p.playbackState == Player.STATE_ENDED } catch (_: Exception) { false }
+        val playWhenReady = try { p.playWhenReady } catch (_: Exception) { false }
+        val pos = try { p.currentPosition } catch (_: Exception) { 0L }
+        val ctx = FastStartUpgradeRules.Context(
+            videoId = currentVideoId,
+            generation = loadGeneration,
+            source = sel.source,
+            height = sel.height,
+            playWhenReady = playWhenReady,
+            ended = ended
+        )
+        val offer = FastStartUpgradeRules.UpgradeOffer(
+            videoId = videoId,
+            generation = generation,
+            targetSource = outcome.selection.source,
+            targetHeight = outcome.height
+        )
+        when (val decision = FastStartUpgradeRules.decideUpgrade(ctx, offer, pos, elapsedMs)) {
+            is FastStartUpgradeRules.Decision.Apply -> {
+                fastStartUpgradePending = false
+                diagnostics = diagnostics.copy(
+                    maxAvailHeight = maxOf(diagnostics.maxAvailHeight, outcome.qualities.maxOfOrNull { it.height } ?: outcome.height)
+                )
+                applySelection(outcome.selection, decision.posMs, announceResume = false, showLoading = false)
+                player?.playWhenReady = decision.keepPlaying
+                PlaybackDebugLog.add(
+                    "UPGRADE",
+                    FastStartUpgradeRules.upgradeLogMessage(
+                        decision.fromHeight, decision.toHeight, decision.posMs, decision.elapsedMs
+                    )
+                )
+                toast("고화질(${outcome.qualityLabel})로 전환했습니다")
+            }
+            is FastStartUpgradeRules.Decision.Ignore -> {
+                if (decision.reason != FastStartUpgradeRules.REASON_VIDEO_CHANGED &&
+                    decision.reason != FastStartUpgradeRules.REASON_STALE_GENERATION
+                ) {
+                    PlaybackDebugLog.add("UPGRADE", "ignored id=$videoId reason=${decision.reason} h=${sel.height}")
+                }
+                if (decision.reason == FastStartUpgradeRules.REASON_PAUSED ||
+                    decision.reason == FastStartUpgradeRules.REASON_ENDED ||
+                    decision.reason == FastStartUpgradeRules.REASON_NO_GAIN ||
+                    decision.reason == FastStartUpgradeRules.REASON_BELOW_HD
+                ) {
+                    fastStartUpgradePending = false
+                    updateQualityChip(sel)
+                }
+            }
+        }
     }
 
     private fun cancelBgUpgrade() {
@@ -1202,7 +1374,11 @@ class VideoPlayerActivity : AppCompatActivity() {
             PlaybackDebugLog.add("SRV", "warm_skip_proxy_failed id=$videoId")
             return
         }
-        if (bgSrvInFlightId == videoId || (bgSrvVideoId == videoId && bgSrvOutcome != null)) return
+        if ((bgSrvInFlightId == videoId && bgSrvGen == loadGeneration) ||
+            (bgSrvVideoId == videoId && bgSrvOutcome != null && bgSrvGen == loadGeneration)
+        ) return
+        val gen = loadGeneration
+        bgSrvGen = gen
         bgSrvVideoId = videoId
         bgSrvOutcome = null
         bgSrvWaiting = false
@@ -1218,17 +1394,23 @@ class VideoPlayerActivity : AppCompatActivity() {
             }
             val ms = System.currentTimeMillis() - t0
             PlaybackDebugLog.add("SRV", "warm_done id=$videoId st=${if (outcome is ServerResolveOutcome.Success) "OK" else "FAIL"} ms=$ms")
-            if (bgSrvInFlightId == videoId) bgSrvInFlightId = ""
+            if (bgSrvInFlightId == videoId && bgSrvGen == gen) bgSrvInFlightId = ""
             if (outcome is ServerResolveOutcome.Success && bgSrvVideoId == videoId) {
-                bgSrvOutcome = outcome
                 // v1.43: 웜 결과는 늦게 끝나더라도 항상 인메모리 캐시에 저장해 다음 재생에서 바로 씁니다.
                 StreamPrefetchCache.put(videoId, maxHeight, outcome, System.currentTimeMillis())
+                if (bgSrvGen != gen) return@Thread
+                bgSrvOutcome = outcome
                 handler.post {
-                    if (destroyed || currentVideoId != videoId) return@post
-                    val phoneInPlay = !awaitingPhoneIt && currentSelection?.source == StreamSource.PHONE
-                    if (phoneInPlay) {
-                        // v1.43: 이미 PHONE 재생 중 → 끊지 않고 캐시에만 저장합니다.
+                    if (destroyed || currentVideoId != videoId || gen != loadGeneration) return@post
+                    val cur = currentSelection
+                    if (!awaitingPhoneIt && cur?.source == StreamSource.PHONE) {
+                        // v1.43: 이미 PHONE HD 재생 중 → 끊지 않고 캐시에만 저장합니다.
                         PlaybackDebugLog.add("SRV", "warm_late_cached id=$videoId")
+                        return@post
+                    }
+                    if (!awaitingPhoneIt && cur?.source == StreamSource.PHONE_FAST) {
+                        // v1.48: 360p 즉시 재생 중 → 도착한 서버 HD 로 현재 위치·재생 상태를 유지한 채 업그레이드합니다.
+                        tryUpgradeToServer(outcome, videoId, gen, maxHeight, upgradeElapsedMs())
                         return@post
                     }
                     if (bgSrvWaiting || awaitingPhoneIt) {
@@ -1241,8 +1423,9 @@ class VideoPlayerActivity : AppCompatActivity() {
                     }
                 }
             } else {
+                if (bgSrvGen != gen) return@Thread
                 handler.post {
-                    if (destroyed || currentVideoId != videoId || !bgSrvWaiting) return@post
+                    if (destroyed || currentVideoId != videoId || gen != loadGeneration || !bgSrvWaiting) return@post
                     bgSrvWaiting = false
                     startStage0(config, videoId, maxHeight, pendingStartMs, restorePlay = true, qualitySwitch = false)
                 }
@@ -1387,7 +1570,8 @@ class VideoPlayerActivity : AppCompatActivity() {
         cookie: String,
         preferHeight: Int?,
         request: RangeRetryRules.ResolveRequest,
-        hooks: PhoneRecoveryHooks?
+        hooks: PhoneRecoveryHooks?,
+        fastStart: Boolean = false
     ): RangeRetryRules.ResolveResult {
         if (cookie.isBlank()) {
             return RangeRetryRules.ResolveResult(
@@ -1403,7 +1587,8 @@ class VideoPlayerActivity : AppCompatActivity() {
                     cookieHeader = cookie,
                     preferHeight = preferHeight,
                     decipher = EjsWebViewCipherDecipher,
-                    excludeClients = excluded
+                    excludeClients = excluded,
+                    fastStart360 = fastStart
                 )
             } catch (_: Exception) {
                 PhoneInnerTubeOutcome.Failure(PhoneInnerTubeResolver.STATUS_ERROR, 0L)
@@ -2022,11 +2207,14 @@ class VideoPlayerActivity : AppCompatActivity() {
         }
         currentIsProxy = proxyDirect
         currentSelection = sel
-        val phoneClientTag = if (sel.source == StreamSource.PHONE) {
+        // v1.48: fast-start 360p 가 아닌 선택(서버 HD·폰 HD·캡처·웹 등)으로 바뀌면 업그레이드 대기를 해제합니다.
+        if (sel.source != StreamSource.PHONE_FAST) fastStartUpgradePending = false
+        val isPhoneSource = sel.source == StreamSource.PHONE || sel.source == StreamSource.PHONE_FAST
+        val phoneClientTag = if (isPhoneSource) {
             phoneClient.trim().ifBlank { currentPhoneClient }.ifBlank { "none" }
         } else ""
-        currentPhoneClient = if (sel.source == StreamSource.PHONE) phoneClientTag else ""
-        if (sel.source == StreamSource.PHONE || sel.source == StreamSource.SERVER) TvHotspotProxyServer.setCurrentStream(currentVideoId, currentTitle, sel)
+        currentPhoneClient = if (isPhoneSource) phoneClientTag else ""
+        if (isPhoneSource || sel.source == StreamSource.SERVER) TvHotspotProxyServer.setCurrentStream(currentVideoId, currentTitle, sel)
         if (showLoading) {
             loadingText.text = "고화질 재생 준비 중…"
             loadingOverlay.visibility = View.VISIBLE
@@ -2039,6 +2227,7 @@ class VideoPlayerActivity : AppCompatActivity() {
             StreamSource.CAPTURED -> synchronized(captureLock) { HashMap(capturedHeaders) }
             StreamSource.SERVER -> sel.httpHeaders
             StreamSource.PHONE -> sel.httpHeaders
+            StreamSource.PHONE_FAST -> sel.httpHeaders
             StreamSource.DIRECT -> emptyMap()
         }
         val headers = LinkedHashMap<String, String>()
@@ -2051,7 +2240,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         } else {
             headers["Referer"] = captured["Referer"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com/"
             headers["Origin"] = captured["Origin"]?.takeIf { it.isNotBlank() } ?: "https://www.youtube.com"
-            sendCookie = cookie.isNotBlank() && !(sel.source == StreamSource.PHONE && phoneForceNoCookie)
+            sendCookie = cookie.isNotBlank() && !(isPhoneSource && phoneForceNoCookie)
             if (sendCookie) headers["Cookie"] = cookie
             captured[ServerResolverRules.HEADER_API_KEY]?.takeIf { it.isNotBlank() }?.let { apiKey ->
                 headers[ServerResolverRules.HEADER_API_KEY] = apiKey
@@ -2066,7 +2255,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         )
         val userAgent = captured["User-Agent"]?.takeIf { it.isNotBlank() } ?: PLAYER_UA
 
-        val rangeSource = sel.source == StreamSource.PHONE || sel.source == StreamSource.SERVER
+        val rangeSource = isPhoneSource || sel.source == StreamSource.SERVER
         val netKeySnapshot = routeNetKey
         val videoIdSnapshot = currentVideoId
         // v1.46: phoneStable 보수화 — audio 포함 전체 2MB + READY 후 3초 무사고 + 403 없음일 때만 판정합니다.
@@ -2092,8 +2281,10 @@ class VideoPlayerActivity : AppCompatActivity() {
             null
         }
         // v1.46: PHONE 403 복구 3단계(URL 재해석) 훅 — 같은 영상·트랙·itag 의 새 URL 을 폰에서 다시 해석합니다.
-        val phoneRecoveryHooks: PhoneRecoveryHooks? = if (sel.source == StreamSource.PHONE && videoIdSnapshot.isNotBlank()) {
+        // v1.48: PHONE_FAST(360p) 도 같은 훅을 쓰되, 재해석은 fast-start(360p, TVHTML5/MWEB 회전) 로 요청합니다.
+        val phoneRecoveryHooks: PhoneRecoveryHooks? = if (isPhoneSource && videoIdSnapshot.isNotBlank()) {
             val resolveHeight = sel.height.takeIf { it > 0 }
+            val fastStartRecovery = sel.source == StreamSource.PHONE_FAST
             val cookieSnapshot = readYouTubeCookieHeader()
             val monitorRef = phoneMonitor
             val budget = phoneRecoveryBudget
@@ -2101,7 +2292,11 @@ class VideoPlayerActivity : AppCompatActivity() {
             var hooksRef: PhoneRecoveryHooks? = null
             val created = PhoneRecoveryHooks(
                 budget = budget,
-                resolveUrl = { req -> resolvePhoneUrlForRecovery(videoIdSnapshot, cookieSnapshot, resolveHeight, req, hooksRef) },
+                resolveUrl = { req ->
+                    resolvePhoneUrlForRecovery(
+                        videoIdSnapshot, cookieSnapshot, resolveHeight, req, hooksRef, fastStartRecovery
+                    )
+                },
                 on403 = { tr, it, p, _ -> monitorRef?.on403(tr, it, p) }
             )
             hooksRef = created
@@ -2346,8 +2541,8 @@ class VideoPlayerActivity : AppCompatActivity() {
                 options.getOrNull(item.itemId - QUALITY_OPTION_BASE)?.height
             }
             preferHeight = chosenHeight
-            if (selectionNow.source == StreamSource.PHONE) {
-                // 폰 직접 인증 InnerTube: 다른 해상도를 고르면 그 화질로 다시 해석합니다(실패 시 현재 화면 유지).
+            if (selectionNow.source == StreamSource.PHONE || selectionNow.source == StreamSource.PHONE_FAST) {
+                // 폰 직접 인증 InnerTube(및 360p fast-start): 다른 해상도를 고르면 그 화질로 다시 해석합니다(실패 시 현재 화면 유지).
                 val keepPos = try {
                     player?.currentPosition ?: 0L
                 } catch (_: Exception) {
@@ -2419,15 +2614,21 @@ class VideoPlayerActivity : AppCompatActivity() {
         StreamSource.CAPTURED -> "HD가로채기"
         StreamSource.SERVER -> "서버 yt-dlp"
         StreamSource.PHONE -> "폰 직접 인증"
+        StreamSource.PHONE_FAST -> "폰 빠른 시작"
         StreamSource.DIRECT -> "직접"
     }
 
     private fun updateQualityChip(selection: StreamSelection) {
         val label = selection.qualityLabel.ifBlank { "자동" }
-        btnQuality.text = label
         val sourceLabel = sourceLabelFor(selection.source)
         lastSourceText = "ExoPlayer · $label ($sourceLabel)"
         btnQuality.contentDescription = "화질 선택 · $lastSourceText"
+        // v1.48: 360p 즉시 재생 중에는 서버 HD 도착을 기다린다는 표시를 기존 화질 배지에 작게 띄웁니다.
+        btnQuality.text = if (selection.source == StreamSource.PHONE_FAST && fastStartUpgradePending) {
+            "$label → 720p 준비 중…"
+        } else {
+            label
+        }
     }
 
     private fun navigatePlaylist(delta: Int) {

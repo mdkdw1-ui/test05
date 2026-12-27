@@ -268,6 +268,33 @@ object StreamSelector {
     }
 
     /**
+     * v1.48: 360p fast-start 전용 — `formats`(영상+오디오 한 파일) 중 평문 URL 이고 지정 itag 인 항목만 고릅니다.
+     * 예: itag=18 progressive 360p. 없으면 null.
+     */
+    fun selectProgressiveByItag(
+        playerResponseJson: String?,
+        itag: Int,
+        maxHeight: Int = 0
+    ): StreamSelection.Progressive? {
+        val parsed = parse(playerResponseJson)
+        if (!parsed.found || parsed.status != "OK") return null
+        val sd = parsed.streamingData ?: return null
+        val match = sd.formats.firstOrNull {
+            it.itag == itag && it.isVideo && it.hasPlainUrl && it.height > 0 &&
+                videoCodecRank(it) < UNSUPPORTED && (maxHeight <= 0 || it.height <= maxHeight)
+        } ?: return null
+        return StreamSelection.Progressive(
+            url = match.url,
+            height = match.height,
+            qualityLabel = qualityLabel(match),
+            codec = videoCodecFamily(match),
+            qualities = qualitiesFrom(listOf(match)),
+            autoHeight = match.height,
+            autoLabel = qualityLabel(match)
+        )
+    }
+
+    /**
      * streamingData 전체를 요약합니다(cipher 개수, 최고 가용 해상도, 최고 cipher 해상도, itag 메타 맵).
      * Stage 2 진입 판단과 가로챈 후보의 메타 교차 매칭에 쓰입니다.
      */
