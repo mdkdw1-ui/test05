@@ -8,11 +8,8 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 폰 직접 인증 InnerTube 호출을 단위 테스트에서 대체할 수 있게 분리한 함수형 인터페이스.
@@ -28,7 +25,7 @@ fun interface PhoneInnerTubeFetcher {
     ): ServerHttpResult
 }
 
-/** InnerTube 클라이언트 설정(WEB → MWEB → TVHTML5 순으로 시도). */
+/** InnerTube 클라이언트 설정(v1.47 우선순위: TVHTML5 → MWEB → WEB → WEB_CREATOR). */
 data class InnerTubeClient(
     val clientName: String,
     val clientVersion: String,
@@ -70,7 +67,8 @@ sealed class PhoneInnerTubeOutcome {
             qualityLabel = qualityLabel,
             kind = kind,
             qualities = qualities,
-            httpHeaders = httpHeaders
+            httpHeaders = httpHeaders,
+            client = client
         )
     }
 
@@ -142,17 +140,31 @@ object PhoneInnerTubeResolver {
         "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.1.1026294-gold " +
             "(unlike Gecko) v8/8.8.278.8-jit gles Starboard/17"
 
-    /** 시도 순서: WEB → MWEB → TVHTML5 (비공개 영상에서 쿠키 + SAPISIDHASH 가 통하는 클라이언트만). */
+    /**
+     * v1.47 시도·채택 우선순위: TVHTML5 → MWEB → WEB → WEB_CREATOR.
+     * v1.46 실기기 로그에서 WEB_CREATOR(1순위) 스트림이 오프셋 403을 냈기 때문에
+     * 같은 HTTP 200을 주던 TVHTML5/MWEB/WEB를 먼저 채택하는 실험입니다.
+     */
     val CLIENTS: List<InnerTubeClient> = listOf(
-        InnerTubeClient("WEB", WEB_CLIENT_VERSION, "1", UA_DESKTOP),
+        InnerTubeClient("TVHTML5", TV_CLIENT_VERSION, "7", UA_TV),
         InnerTubeClient("MWEB", WEB_CLIENT_VERSION, "2", UA_MOBILE),
-        InnerTubeClient("TVHTML5", TV_CLIENT_VERSION, "7", UA_TV)
+        InnerTubeClient("WEB", WEB_CLIENT_VERSION, "1", UA_DESKTOP),
+        InnerTubeClient("WEB_CREATOR", WEB_CREATOR_CLIENT_VERSION, "62", UA_DESKTOP)
     )
 
-    private val WEB_CREATOR_CLIENT = InnerTubeClient(
-        "WEB_CREATOR", WEB_CREATOR_CLIENT_VERSION, "62", UA_DESKTOP
-    )
-    private val RESOLVE_CLIENTS: List<InnerTubeClient> = listOf(WEB_CREATOR_CLIENT) + CLIENTS
+    /** 로그의 `c=` 값으로 쓰는 안전한 짧은 클라이언트 태그(버전·요청 내용 없음). */
+    fun clientTagOf(clientName: String?): String {
+        val t = clientName?.trim().orEmpty().uppercase(Locale.ROOT)
+        val safe = t.filter { it.isLetterOrDigit() || it == '_' }.take(12)
+        return safe.ifBlank { "none" }
+    }
+
+    /** 제외 목록(exclude used client)을 뺀 우선순위 후보. 모두 제외되면 전체 순서로 순환합니다. */
+    fun candidateClients(excludeClients: Set<String>): List<InnerTubeClient> {
+        val excluded = excludeClients.map { it.trim().uppercase(Locale.ROOT) }.toSet()
+        val remaining = CLIENTS.filter { it.clientName.uppercase(Locale.ROOT) !in excluded }
+        return remaining.ifEmpty { CLIENTS }
+    }
 
     private const val HEX = "0123456789abcdef"
     private val KNOWN_DIAG_STATUSES = listOf(
@@ -285,7 +297,9 @@ object PhoneInnerTubeResolver {
         fetcher: PhoneInnerTubeFetcher = UrlConnectionPhoneInnerTubePoster,
         clock: () -> Long = { System.currentTimeMillis() },
         parallel: Boolean = (fetcher === UrlConnectionPhoneInnerTubePoster),
-        decipher: PhoneCipherDecipher? = null
+        decipher: PhoneCipherDecipher? = null,
+        /** v1.47: 이미 써 본(스트림 403을 낸) 클라이언트를 재해석에서 제외합니다. */
+        excludeClients: Set<String> = emptySet()
     ): PhoneInnerTubeOutcome {
         val startMs = clock()
         val id = videoId.trim()
@@ -297,12 +311,13 @@ object PhoneInnerTubeResolver {
         if (cookie.isEmpty() || sapisid == null) {
             return PhoneInnerTubeOutcome.Failure(STATUS_NO_COOKIE, elapsed(startMs, clock()))
         }
-        if (parallel && CLIENTS.size > 1) {
-            return resolveParallel(id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, decipher)
+        val candidates = candidateClients(excludeClients)
+        if (parallel && candidates.size > 1) {
+            return resolveParallel(id, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, decipher, candidates)
         }
 
         var lastFailure: PhoneInnerTubeOutcome.Failure? = null
-        for (client in if (fetcher === UrlConnectionPhoneInnerTubePoster) RESOLVE_CLIENTS else CLIENTS) {
+        for (client in candidates) {
             val remaining = TOTAL_BUDGET_MS - elapsed(startMs, clock())
             if (remaining <= 0L) {
                 return lastFailure ?: PhoneInnerTubeOutcome.Failure(
@@ -338,15 +353,14 @@ object PhoneInnerTubeResolver {
         fetcher: PhoneInnerTubeFetcher,
         clock: () -> Long,
         startMs: Long,
-        decipher: PhoneCipherDecipher?
+        decipher: PhoneCipherDecipher?,
+        candidates: List<InnerTubeClient>
     ): PhoneInnerTubeOutcome {
-        val winner = AtomicReference<PhoneInnerTubeOutcome.Success?>(null)
-        val failures = ConcurrentLinkedQueue<PhoneInnerTubeOutcome.Failure>()
-        val cipherCandidates = ConcurrentLinkedQueue<Pair<String, InnerTubeClient>>()
-        val remainingTasks = AtomicInteger(RESOLVE_CLIENTS.size)
-        val done = CountDownLatch(1)
+        val n = candidates.size
+        val results = arrayOfNulls<Pair<PhoneInnerTubeOutcome, String?>>(n)
+        val lock = Object()
         val seq = AtomicInteger(0)
-        val executor = Executors.newFixedThreadPool(RESOLVE_CLIENTS.size) { r ->
+        val executor = Executors.newFixedThreadPool(n) { r ->
             Thread(r, "phone-it-${seq.incrementAndGet()}").apply { isDaemon = true }
         }
         // v1.43: 출발 전 STS 동기 블로킹 제거 — 캐시가 신선하면 즉시 사용하고, 미캐시면 비동기 워밍만 걸어 둡니다.
@@ -358,109 +372,115 @@ object PhoneInnerTubeResolver {
             if (useEjs) EjsWebViewCipherDecipher.cachedSignatureTimestampIfFresh() else null
         }
         try {
-            for (client in RESOLVE_CLIENTS) {
+            // 네 요청은 동시에 보내되, 채택·복호화는 반드시 candidates 우선순위 순서로만 합니다.
+            for ((index, client) in candidates.withIndex()) {
                 executor.execute {
-                    try {
+                    val fetched: Pair<PhoneInnerTubeOutcome, String?> = try {
                         val remaining = TOTAL_BUDGET_MS - elapsed(startMs, clock())
-                        if (remaining <= 0L || winner.get() != null) {
-                            failures.add(PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()), client = client.clientName))
-                            return@execute
-                        }
-                        val fetched = fetchSingleClient(client, videoId, cookie, sapisid, preferHeight, nowSec, fetcher, clock, startMs, remaining, cipherCandidates, stsProvider)
-                        val outcome = fetched.first
-                        if (outcome is PhoneInnerTubeOutcome.Success) {
-                            if (winner.compareAndSet(null, outcome)) done.countDown()
+                        if (remaining <= 0L) {
+                            PhoneInnerTubeOutcome.Failure(
+                                STATUS_TIMEOUT, elapsed(startMs, clock()), client = client.clientName
+                            ) to null
                         } else {
-                            val failure = outcome as PhoneInnerTubeOutcome.Failure
-                            failures.add(failure)
-                            // v1.43: WEB_CREATOR 가 CIPHER_ONLY 를 받으면 나머지 3개 대기 없이 즉시 EJS 복호화를 시작합니다.
-                            val body = fetched.second
-                            if (client.clientName == "WEB_CREATOR" && failure.status == STATUS_CIPHER_ONLY &&
-                                decipher != null && !body.isNullOrBlank()
-                            ) {
-                                PlaybackDebugLog.add(
-                                    "ITUBE_EARLY",
-                                    "c=WEB_CREATOR st=CIPHER_ONLY ms=${elapsed(startMs, clock())}"
-                                )
-                                val solved = try {
-                                    PhoneCipherHelper.selectAndDecipher(
-                                        body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher
-                                    )
-                                } catch (_: Exception) {
-                                    null
-                                }
-                                if (solved is PhoneInnerTubeOutcome.Success &&
-                                    (preferHeight != null || solved.height >= MIN_HD_HEIGHT)
-                                ) {
-                                    cipherCandidates.removeIf { it.second.clientName == "WEB_CREATOR" }
-                                    PlaybackDebugLog.add(
-                                        "ITUBE_EARLY",
-                                        "c=WEB_CREATOR ok h=${solved.height} ms=${elapsed(startMs, clock())}"
-                                    )
-                                    if (winner.compareAndSet(null, solved)) done.countDown()
-                                } else {
-                                    val d = when (solved) {
-                                        is PhoneInnerTubeOutcome.Failure -> solved.detail.take(24)
-                                        is PhoneInnerTubeOutcome.Success -> "LOWRES_${solved.height}"
-                                        else -> "none"
-                                    }
-                                    PlaybackDebugLog.add("ITUBE_EARLY", "c=WEB_CREATOR fail d=$d ms=${elapsed(startMs, clock())}")
-                                }
-                            }
+                            fetchSingleClient(
+                                client, videoId, cookie, sapisid, preferHeight, nowSec,
+                                fetcher, clock, startMs, remaining, null, stsProvider
+                            )
                         }
                     } catch (_: Exception) {
-                        failures.add(PhoneInnerTubeOutcome.Failure(STATUS_ERROR, elapsed(startMs, clock()), client = client.clientName))
-                    } finally {
-                        if (remainingTasks.decrementAndGet() == 0) done.countDown()
+                        PhoneInnerTubeOutcome.Failure(
+                            STATUS_ERROR, elapsed(startMs, clock()), client = client.clientName
+                        ) to null
+                    }
+                    synchronized(lock) {
+                        results[index] = fetched
+                        lock.notifyAll()
                     }
                 }
             }
-            val waitMs = (TOTAL_BUDGET_MS - elapsed(startMs, clock())).coerceAtLeast(1L)
-            try {
-                done.await(waitMs, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-        } finally {
-            executor.shutdownNow()
-        }
-        winner.get()?.let { return it }
-        if (decipher != null && cipherCandidates.isNotEmpty()) {
-            val ordered = cipherCandidates.sortedBy { c ->
-                when (c.second.clientName) {
-                    "WEB_CREATOR" -> 0
-                    "TVHTML5" -> 1
-                    "MWEB" -> 2
-                    "WEB" -> 3
-                    else -> 3
-                }
-            }
+            val failures = ArrayList<PhoneInnerTubeOutcome.Failure>(n)
             var fallbackSuccess: PhoneInnerTubeOutcome.Success? = null
             var bestDetail = "DECIPHER_ERR"
             var bestClient = ""
             var bestRank = 99
-            for ((body, client) in ordered) {
-                val solved = PhoneCipherHelper.selectAndDecipher(
-                    body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher
-                )
-                if (solved is PhoneInnerTubeOutcome.Success) {
-                    if (solved.height >= MIN_HD_HEIGHT) return solved.copy(elapsedMs = elapsed(startMs, clock()))
-                    if (fallbackSuccess == null || solved.height > fallbackSuccess.height) {
-                        fallbackSuccess = solved
+            for ((index, client) in candidates.withIndex()) {
+                var fetched: Pair<PhoneInnerTubeOutcome, String?>?
+                synchronized(lock) {
+                    while (results[index] == null) {
+                        val remaining = TOTAL_BUDGET_MS - elapsed(startMs, clock())
+                        if (remaining <= 0L) break
+                        try {
+                            lock.wait(minOf(remaining, 50L))
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
                     }
+                    fetched = results[index]
+                }
+                val pair = fetched
+                if (pair == null) {
+                    failures.add(PhoneInnerTubeOutcome.Failure(
+                        STATUS_TIMEOUT, elapsed(startMs, clock()), client = client.clientName
+                    ))
                     continue
                 }
-                if (solved is PhoneInnerTubeOutcome.Failure && solved.detail.isNotBlank()) {
-                    val rank = when {
-                        solved.detail.startsWith("V_") || solved.detail.startsWith("A_") || solved.detail.startsWith("P_") -> 0
-                        solved.detail.startsWith("NO_HD_") -> 1
-                        solved.detail.startsWith("SABR_") -> 2
-                        else -> 3
+                val outcome = pair.first
+                if (outcome is PhoneInnerTubeOutcome.Success) {
+                    // 앞선 우선순위 후보들이 모두 실패했고 이 후보가 최초 성공 → 즉시 채택.
+                    return outcome.copy(elapsedMs = elapsed(startMs, clock()))
+                }
+                val failure = outcome as PhoneInnerTubeOutcome.Failure
+                failures.add(failure)
+                val body = pair.second
+                if (decipher != null && !body.isNullOrBlank() &&
+                    (failure.status == STATUS_CIPHER_ONLY || failure.status == STATUS_LOW_RES_ONLY)
+                ) {
+                    PlaybackDebugLog.add(
+                        "ITUBE_EARLY",
+                        "c=${client.clientName} st=${failure.status} ms=${elapsed(startMs, clock())}"
+                    )
+                    val solved = try {
+                        PhoneCipherHelper.selectAndDecipher(
+                            body, videoId, client, preferHeight, elapsed(startMs, clock()), decipher
+                        )
+                    } catch (_: Exception) {
+                        null
                     }
-                    if (rank < bestRank) {
-                        bestRank = rank
-                        bestDetail = solved.detail
-                        bestClient = solved.client
+                    if (solved is PhoneInnerTubeOutcome.Success &&
+                        (preferHeight != null || solved.height >= MIN_HD_HEIGHT)
+                    ) {
+                        PlaybackDebugLog.add(
+                            "ITUBE_EARLY",
+                            "c=${client.clientName} ok h=${solved.height} ms=${elapsed(startMs, clock())}"
+                        )
+                        return solved.copy(elapsedMs = elapsed(startMs, clock()))
+                    }
+                    if (solved is PhoneInnerTubeOutcome.Success) {
+                        if (fallbackSuccess == null || solved.height > fallbackSuccess.height) {
+                            fallbackSuccess = solved
+                        }
+                        val d = "LOWRES_${solved.height}"
+                        PlaybackDebugLog.add("ITUBE_EARLY", "c=${client.clientName} fail d=$d ms=${elapsed(startMs, clock())}")
+                    } else {
+                        val d = when (solved) {
+                            is PhoneInnerTubeOutcome.Failure -> solved.detail.take(24).ifBlank { "none" }
+                            else -> "none"
+                        }
+                        PlaybackDebugLog.add("ITUBE_EARLY", "c=${client.clientName} fail d=$d ms=${elapsed(startMs, clock())}")
+                        if (solved is PhoneInnerTubeOutcome.Failure && solved.detail.isNotBlank()) {
+                            val rank = when {
+                                solved.detail.startsWith("V_") || solved.detail.startsWith("A_") || solved.detail.startsWith("P_") -> 0
+                                solved.detail.startsWith("NO_HD_") -> 1
+                                solved.detail.startsWith("SABR_") -> 2
+                                else -> 3
+                            }
+                            if (rank < bestRank) {
+                                bestRank = rank
+                                bestDetail = solved.detail
+                                bestClient = solved.client
+                            }
+                        }
                     }
                 }
             }
@@ -470,11 +490,11 @@ object PhoneInnerTubeResolver {
                 .copy(
                     elapsedMs = elapsed(startMs, clock()),
                     client = bestClient.ifBlank { best?.client.orEmpty() },
-                    detail = bestDetail
+                    detail = if (bestDetail != "DECIPHER_ERR") bestDetail else best?.detail.orEmpty()
                 )
+        } finally {
+            executor.shutdownNow()
         }
-        return failures.minByOrNull { failurePriority(it.status) }
-            ?: PhoneInnerTubeOutcome.Failure(STATUS_TIMEOUT, elapsed(startMs, clock()))
     }
 
     private fun failurePriority(status: String): Int = when (status) {

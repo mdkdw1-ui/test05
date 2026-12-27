@@ -383,9 +383,10 @@ class RangeRetry403Test {
             resolve = { req ->
                 resolveRequests.add(req)
                 clock.advance(820) // 재해석 소요 시간은 시도 상한에 포함하지 않음(별도 기록)
-                RangeRetryRules.ResolveResult(true, newHostUrl, ms = 820, matchedBy = "itag", status = "OK")
+                RangeRetryRules.ResolveResult(true, newHostUrl, ms = 820, matchedBy = "itag", status = "OK", client = "MWEB")
             },
-            totalResolv = { 1 }
+            totalResolv = { 1 },
+            clientTag = "TVHTML5"
         )
         assertTrue(outcome.ok)
         assertEquals("resolve", outcome.winningStep?.label)
@@ -422,6 +423,7 @@ class RangeRetry403Test {
         assertTrue(resolveLine, resolveLine.contains("newSig=1"))
         assertTrue(resolveLine, resolveLine.contains("match=itag"))
         assertTrue(resolveLine, resolveLine.contains("status=OK"))
+        assertTrue(resolveLine, resolveLine.contains("c=MWEB"))
         assertTrue(PlaybackDebugLog.isCoreEvent(resolveLine))
 
         val recover = lines.single { it.contains("[PHONE_RECOVER]") }
@@ -432,6 +434,7 @@ class RangeRetry403Test {
         assertTrue(recover, recover.contains("ok=1"))
         assertTrue(recover, recover.contains("totalResolv=1"))
         assertTrue(recover, recover.contains("resolvMs=820"))
+        assertTrue(recover, recover.contains("c=MWEB"))
         assertTrue(PlaybackDebugLog.isCoreEvent(recover))
 
         val finalTry = lines.filter { it.contains("[RNG] 403recover ") }.last()
@@ -770,7 +773,7 @@ class RangeRetry403Test {
         assertTrue(msg, msg.contains("ms=48"))
         assertTrue(msg, msg.contains("ok=0"))
 
-        val summary = RangeRetryRules.recoverSummaryMessage("audio", "140", 524_288L, "128k", true, 1460L, 1, 820L)
+        val summary = RangeRetryRules.recoverSummaryMessage("audio", "140", 524_288L, "128k", true, 1460L, 1, 820L, "TVHTML5")
         assertTrue(summary, summary.contains("track=audio"))
         assertTrue(summary, summary.contains("itag=140"))
         assertTrue(summary, summary.contains("pos=524288"))
@@ -778,6 +781,7 @@ class RangeRetry403Test {
         assertTrue(summary, summary.contains("ok=1"))
         assertTrue(summary, summary.contains("ms=1460"))
         assertTrue(summary, summary.contains("totalResolv=1"))
+        assertTrue(summary, summary.contains("c=TVHTML5"))
 
         // [RNG], [RNG_RESOLVE], [PHONE_RECOVER] 모두 핵심 로그(CORE_TAGS)에 포함됩니다.
         assertTrue(PlaybackDebugLog.CORE_TAGS.contains("RNG"))
@@ -793,4 +797,75 @@ class RangeRetry403Test {
         assertTrue(lines[2], lines[2].contains("[PHONE_RECOVER]"))
         for (l in lines) assertTrue(l, PlaybackDebugLog.isCoreEvent(l))
     }
+
+    // ------------------------------------------------------------ v1.47 code=-2 예외명 로그
+
+    @Test
+    fun v147CodeMinus2AttemptLogsShortExceptionNameWithoutUrlOrIp() {
+        val clock = FakeClock()
+        val ex = java.net.SocketTimeoutException("connect failed https://1.2.3.4/videoplayback?token=SECRET")
+        val errTag = RangeRetryRules.errorTagOf(ex)
+        assertEquals("SocketTimeoutException", errTag)
+        assertTrue(errTag.length <= 24)
+        assertFalse(errTag.contains("1.2.3.4"))
+        assertFalse(errTag.contains("https"))
+
+        val outcome = RangeRetryRules.run(
+            videoId = videoId, track = track, pos = pos,
+            currentChunkSize = 512L * 1024L,
+            currentUrl = oldUrl,
+            canResolve = true,
+            clockMs = clock::read,
+            jitterMs = { 0L },
+            sleepMs = { ms -> clock.advance(ms) },
+            attempt = { step, _ ->
+                clock.advance(30)
+                if (step.kind == RangeRetryRules.StepKind.RESOLVE) {
+                    // v1.46 실기기 관찰과 같은 지점: 재해석된 새 호스트 시도에서 HTTP 코드 없이 예외(code=-2).
+                    RangeRetryRules.AttemptResult(false, -2, "gv:rr2", errTag)
+                } else {
+                    RangeRetryRules.AttemptResult(false, 403, "gv:rr1")
+                }
+            },
+            resolve = {
+                clock.advance(200)
+                RangeRetryRules.ResolveResult(true, newHostUrl, 200, "itag", "OK", client = "MWEB")
+            },
+            clientTag = "TVHTML5"
+        )
+        assertFalse(outcome.ok)
+        assertEquals(-2, outcome.lastCode)
+        val line = PlaybackDebugLog.snapshot().last { it.contains("[RNG] 403recover ") }
+        assertTrue(line, line.contains("step=resolve"))
+        assertTrue(line, line.contains("code=-2"))
+        assertTrue(line, line.contains("err=SocketTimeoutException"))
+        assertTrue(line, line.contains("host=gv:rr2"))
+        // 예외 메시지·URL·IP·토큰은 절대 로그에 남지 않습니다.
+        assertFalse(line, line.contains("1.2.3.4"))
+        assertFalse(line, line.contains("https"))
+        assertFalse(line, line.contains("SECRET"))
+        assertFalse(line, line.contains("token="))
+        val recover = PlaybackDebugLog.snapshot().single { it.contains("[PHONE_RECOVER]") }
+        assertTrue(recover, recover.contains("c=MWEB"))
+    }
+
+    @Test
+    fun v147ErrorTagOfCoversCommonNetworkExceptionsAndCapsAt24Chars() {
+        assertEquals("UnknownHostException", RangeRetryRules.errorTagOf(java.net.UnknownHostException("1.2.3.4")))
+        assertEquals("SSLException", RangeRetryRules.errorTagOf(javax.net.ssl.SSLException("handshake")))
+        assertEquals("IOException", RangeRetryRules.errorTagOf(java.io.IOException("TOO_MANY_REDIRECTS")))
+        val longName = RangeRetryRules.errorTagOf(UnusuallyLongNamedNetworkFailureException("x"))
+        assertEquals(24, longName.length)
+        assertEquals("UnusuallyLongNamedNetwor", longName)
+        assertEquals("", RangeRetryRules.errorTagOf(null))
+
+        val attempt = RangeRetryRules.Attempt(
+            1, RangeRetryRules.Step("resolve", RangeRetryRules.RETRY_128K, RangeRetryRules.StepKind.RESOLVE),
+            false, -2, "gv:rr2", 469L, 0L, "UnknownHostException"
+        )
+        val msg = RangeRetryRules.attemptLogMessage(attempt, "video", "136", 26437456L)
+        assertTrue(msg, msg.contains("code=-2 err=UnknownHostException"))
+    }
 }
+
+private class UnusuallyLongNamedNetworkFailureException(message: String) : Exception(message)

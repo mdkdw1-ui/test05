@@ -116,6 +116,8 @@ class VideoPlayerActivity : AppCompatActivity() {
     private var parsedJson: String? = null
     private var currentSelection: StreamSelection? = null
     private var preferHeight: Int? = null
+    /** v1.47: 현재 PHONE 선택을 해석한 InnerTube 클라이언트(로그 `c=`·재해석 제외용). */
+    private var currentPhoneClient: String = ""
 
     // Stage 2(HD 스트림 가로채기) 상태
     private val captureLock = Any()
@@ -879,6 +881,7 @@ class VideoPlayerActivity : AppCompatActivity() {
 
         parsedJson = null
         currentSelection = null
+        currentPhoneClient = ""
         firstReadyForLoad = false
         loadStartedAtMs = SystemClock.elapsedRealtime()
         startupMeasured = false
@@ -946,7 +949,7 @@ class VideoPlayerActivity : AppCompatActivity() {
                     phoneIT = PhoneInnerTubeResolver.okDiagToken(cached.height)
                 )
                 loadingText.text = "즉시 재생 준비 중…"
-                applySelection(cached.selection, pendingStartMs, announceResume = true)
+                applySelection(cached.selection, pendingStartMs, announceResume = true, phoneClient = cached.client)
                 if (cached.height < PhoneInnerTubeResolver.MIN_HD_HEIGHT && ServerResolverRules.isActive(serverConfig)) {
                     startBgHdUpgrade(serverConfig, currentVideoId)
                 }
@@ -1088,11 +1091,11 @@ class VideoPlayerActivity : AppCompatActivity() {
                     )
                 }
                 if (qualitySwitch) {
-                    applySelection(selection, keepPos, announceResume = false)
+                    applySelection(selection, keepPos, announceResume = false, phoneClient = outcome.client)
                     player?.playWhenReady = restorePlay
                     toast("화질 변경 · ${selection.qualityLabel} (폰 직접 인증)")
                 } else {
-                    applySelection(selection, keepPos, announceResume = true)
+                    applySelection(selection, keepPos, announceResume = true, phoneClient = outcome.client)
                     if (outcome.height < PhoneInnerTubeResolver.MIN_HD_HEIGHT && ServerResolverRules.isActive(serverConfig)) {
                         // 360p 로 즉시 재생을 시작하고, 뒤에서 조용히 서버 HD(720p/1080p)로 업그레이드합니다.
                         startBgHdUpgrade(serverConfig, currentVideoId)
@@ -1329,11 +1332,11 @@ class VideoPlayerActivity : AppCompatActivity() {
                     )
                 }
                 if (qualitySwitch) {
-                    applySelection(selection, keepPos, announceResume = false)
+                    applySelection(selection, keepPos, announceResume = false, phoneClient = outcome.client)
                     player?.playWhenReady = restorePlay
                     toast("화질 변경 · ${selection.qualityLabel} (서버 yt-dlp)")
                 } else {
-                    applySelection(selection, keepPos, announceResume = true)
+                    applySelection(selection, keepPos, announceResume = true, phoneClient = outcome.client)
                 }
             }
             is ServerResolveOutcome.Failure -> {
@@ -1373,46 +1376,63 @@ class VideoPlayerActivity : AppCompatActivity() {
      * v1.46: PHONE 403 복구 3단계 — URL 재해석.
      * 같은 영상의 InnerTube player 를 폰에서 다시 호출(PhoneInnerTubeResolver + EjsWebViewCipherDecipher)해
      * 같은 itag(없으면 같은 트랙)의 새 URL 을 돌려줍니다. URL·서명 원문은 로그에 남기지 않습니다.
+     *
+     * v1.47: 초기 선택으로 스트림 403을 낸 클라이언트는 [PhoneRecoveryHooks.usedClientSet] 에 남아
+     * 재해석에서 제외되고, 우선순위의 다음 클라이언트로 회전합니다(TVHTML5 → MWEB → WEB → WEB_CREATOR).
+     * audio/video 가 동시에 403을 내도 한 번에 하나만 재해석해 서로 다른 다음 후보로 회전하도록
+     * hooks 객체를 잠금으로 직렬화합니다.
      */
     private fun resolvePhoneUrlForRecovery(
         videoId: String,
         cookie: String,
         preferHeight: Int?,
-        request: RangeRetryRules.ResolveRequest
+        request: RangeRetryRules.ResolveRequest,
+        hooks: PhoneRecoveryHooks?
     ): RangeRetryRules.ResolveResult {
         if (cookie.isBlank()) {
             return RangeRetryRules.ResolveResult(
                 false, ms = 0L, matchedBy = "none", status = PhoneInnerTubeResolver.STATUS_NO_COOKIE
             )
         }
-        val t0 = SystemClock.elapsedRealtime()
-        val outcome = try {
-            PhoneInnerTubeResolver.resolve(
-                videoId = videoId,
-                cookieHeader = cookie,
-                preferHeight = preferHeight,
-                decipher = EjsWebViewCipherDecipher
-            )
-        } catch (_: Exception) {
-            PhoneInnerTubeOutcome.Failure(PhoneInnerTubeResolver.STATUS_ERROR, 0L)
-        }
-        val ms = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
-        if (outcome !is PhoneInnerTubeOutcome.Success) {
-            val status = (outcome as? PhoneInnerTubeOutcome.Failure)?.status ?: PhoneInnerTubeResolver.STATUS_ERROR
+        fun once(): RangeRetryRules.ResolveResult {
+            val excluded = hooks?.usedClientSet().orEmpty()
+            val t0 = SystemClock.elapsedRealtime()
+            val outcome = try {
+                PhoneInnerTubeResolver.resolve(
+                    videoId = videoId,
+                    cookieHeader = cookie,
+                    preferHeight = preferHeight,
+                    decipher = EjsWebViewCipherDecipher,
+                    excludeClients = excluded
+                )
+            } catch (_: Exception) {
+                PhoneInnerTubeOutcome.Failure(PhoneInnerTubeResolver.STATUS_ERROR, 0L)
+            }
+            val ms = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+            if (outcome !is PhoneInnerTubeOutcome.Success) {
+                val status = (outcome as? PhoneInnerTubeOutcome.Failure)?.status ?: PhoneInnerTubeResolver.STATUS_ERROR
+                return RangeRetryRules.ResolveResult(
+                    false, ms = ms, matchedBy = "none",
+                    status = CapturedStreamRules.sanitizeToken(status, 18).ifBlank { "FAIL" }
+                )
+            }
+            // 성공한 클라이언트도 이제 써 본 것으로 표시 → 다음 재해석은 그 다음 후보로 회전합니다.
+            hooks?.markClientUsed(outcome.client)
+            val clientTag = PhoneInnerTubeResolver.clientTagOf(outcome.client)
+            val pick = RangeRetryRules.pickResolvedUrl(outcome.selection, request.track, request.itag)
+                ?: return RangeRetryRules.ResolveResult(
+                    false, ms = ms, matchedBy = "none", status = "NO_MATCH", client = clientTag
+                )
             return RangeRetryRules.ResolveResult(
-                false, ms = ms, matchedBy = "none",
-                status = CapturedStreamRules.sanitizeToken(status, 18).ifBlank { "FAIL" }
+                ok = true,
+                url = pick.url,
+                ms = ms,
+                matchedBy = pick.matchedBy,
+                status = PhoneInnerTubeResolver.STATUS_OK,
+                client = clientTag
             )
         }
-        val pick = RangeRetryRules.pickResolvedUrl(outcome.selection, request.track, request.itag)
-            ?: return RangeRetryRules.ResolveResult(false, ms = ms, matchedBy = "none", status = "NO_MATCH")
-        return RangeRetryRules.ResolveResult(
-            ok = true,
-            url = pick.url,
-            ms = ms,
-            matchedBy = pick.matchedBy,
-            status = PhoneInnerTubeResolver.STATUS_OK
-        )
+        return if (hooks != null) synchronized(hooks) { once() } else once()
     }
 
     private fun readYouTubeCookieHeader(): String {
@@ -1979,7 +1999,8 @@ class VideoPlayerActivity : AppCompatActivity() {
         selection: StreamSelection,
         startAtMs: Long,
         announceResume: Boolean,
-        showLoading: Boolean = true
+        showLoading: Boolean = true,
+        phoneClient: String = ""
     ) {
         val exo = player ?: return
         if (destroyed) return
@@ -2001,6 +2022,10 @@ class VideoPlayerActivity : AppCompatActivity() {
         }
         currentIsProxy = proxyDirect
         currentSelection = sel
+        val phoneClientTag = if (sel.source == StreamSource.PHONE) {
+            phoneClient.trim().ifBlank { currentPhoneClient }.ifBlank { "none" }
+        } else ""
+        currentPhoneClient = if (sel.source == StreamSource.PHONE) phoneClientTag else ""
         if (sel.source == StreamSource.PHONE || sel.source == StreamSource.SERVER) TvHotspotProxyServer.setCurrentStream(currentVideoId, currentTitle, sel)
         if (showLoading) {
             loadingText.text = "고화질 재생 준비 중…"
@@ -2073,21 +2098,26 @@ class VideoPlayerActivity : AppCompatActivity() {
             val monitorRef = phoneMonitor
             val budget = phoneRecoveryBudget
                 ?: PhoneResolveBudget(RangeRetryRules.MAX_RESOLVE_PER_VIDEO).also { phoneRecoveryBudget = it }
-            PhoneRecoveryHooks(
+            var hooksRef: PhoneRecoveryHooks? = null
+            val created = PhoneRecoveryHooks(
                 budget = budget,
-                resolveUrl = { req -> resolvePhoneUrlForRecovery(videoIdSnapshot, cookieSnapshot, resolveHeight, req) },
+                resolveUrl = { req -> resolvePhoneUrlForRecovery(videoIdSnapshot, cookieSnapshot, resolveHeight, req, hooksRef) },
                 on403 = { tr, it, p, _ -> monitorRef?.on403(tr, it, p) }
             )
+            hooksRef = created
+            // v1.47: 초기 선택 클라이언트는 이미 써 본 것으로 표시 → 403 재해석은 다음 후보부터 회전합니다.
+            if (phoneClientTag.isNotBlank() && phoneClientTag != "none") created.markClientUsed(phoneClientTag)
+            created
         } else null
         val videoFactory: DataSource.Factory
         val audioFactory: DataSource.Factory
         if (rangeSource) {
             // v1.43: 트랙별( video=512KB/1MB, audio 동일 청크) 구분과 2MB phoneStable 계측을 위한 별도 DataSource
             videoFactory = PhoneRangeDataSource.Factory(
-                userAgent, headers, sel.source, "video", videoIdSnapshot, null, phoneMonitor, phoneRecoveryHooks
+                userAgent, headers, sel.source, "video", videoIdSnapshot, null, phoneMonitor, phoneRecoveryHooks, phoneClientTag
             )
             audioFactory = PhoneRangeDataSource.Factory(
-                userAgent, headers, sel.source, "audio", videoIdSnapshot, null, phoneMonitor, phoneRecoveryHooks
+                userAgent, headers, sel.source, "audio", videoIdSnapshot, null, phoneMonitor, phoneRecoveryHooks, phoneClientTag
             )
         } else {
             val direct = DefaultHttpDataSource.Factory()

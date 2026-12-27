@@ -44,7 +44,9 @@ class PhoneRangeDataSource(
     /** v1.45 호환: 모니터가 없을 때만 쓰는 기존(video 트랙 2MB) phoneStable 콜백. */
     private val onPhoneStable: (() -> Unit)? = null,
     private val stabilityMonitor: PhoneStabilityMonitor? = null,
-    private val recoveryHooks: PhoneRecoveryHooks? = null
+    private val recoveryHooks: PhoneRecoveryHooks? = null,
+    /** v1.47: 이 스트림 URL 을 해석한 InnerTube 클라이언트(짧은 태그, 로그 `c=`). */
+    private val clientTag: String = ""
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     class Factory(
@@ -55,12 +57,13 @@ class PhoneRangeDataSource(
         private val videoId: String = "",
         private val onPhoneStable: (() -> Unit)? = null,
         private val stabilityMonitor: PhoneStabilityMonitor? = null,
-        private val recoveryHooks: PhoneRecoveryHooks? = null
+        private val recoveryHooks: PhoneRecoveryHooks? = null,
+        private val clientTag: String = ""
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource =
             PhoneRangeDataSource(
                 userAgent, HashMap(defaultHeaders), source, track, videoId,
-                onPhoneStable, stabilityMonitor, recoveryHooks
+                onPhoneStable, stabilityMonitor, recoveryHooks, clientTag
             )
     }
 
@@ -120,8 +123,16 @@ class PhoneRangeDataSource(
     private var perAttemptUrlOverride: String? = null
     /** 재해석으로 성공한 URL — 이후 청크에도 유지합니다(sticky, hooks 로 DataSource 재생성 후에도 공유). */
     private var stickyResolvedUrl: String? = null
+    /** v1.47: 재해석으로 URL 이 바뀌면 그 URL 을 해석한 클라이언트도 함께 바꿉니다. */
+    private var resolvedClientTag: String? = null
 
     private fun stickyUrl(): String? = stickyResolvedUrl ?: recoveryHooks?.stickyUrl(track)
+
+    /** v1.47: 현재 URL 에 연결된 InnerTube 클라이언트 태그(초기 선택 → 재해석 회전 반영). */
+    private fun currentClientTag(): String =
+        resolvedClientTag?.takeIf { it.isNotBlank() }
+            ?: recoveryHooks?.stickyClient(track)
+            ?: clientTag.trim()
     /** 가장 최근 openChunk 가 실제로 요청한(리다이렉트 포함) 최종 URL. */
     private var lastFinalUrl: String? = null
     /** 가장 최근 openChunk 응답 코드(200/206/416/오류). */
@@ -148,6 +159,7 @@ class PhoneRangeDataSource(
         eof = false
         perAttemptUrlOverride = null
         stickyResolvedUrl = null
+        resolvedClientTag = null
         lastFinalUrl = null
         lastResponseCode = 0
         pos0FirstChunk = currentPos == 0L && chunkSize == INITIAL_POS0_CHUNK_SIZE
@@ -366,7 +378,8 @@ class PhoneRangeDataSource(
                 PlaybackDebugLog.add(
                     "RNG_OPEN",
                     "track=$track pos=$currentPos len=$want dns=$dnsTag dnsMs=$dnsMs ttfbMs=$ttfbMs " +
-                        "redir=$redirects code=$code host=${PlaybackDebugLog.hostTagOf(targetUrl)}"
+                        "redir=$redirects code=$code host=${PlaybackDebugLog.hostTagOf(targetUrl)} " +
+                        "c=${PhoneInnerTubeResolver.clientTagOf(currentClientTag())}"
                 )
             }
             val reqInfo = "track=$track len=$want dns=$dnsTag dnsMs=$dnsMs ttfbMs=${((System.nanoTime() - reqStartNs) / 1_000_000L).coerceAtLeast(0L)} redir=$redirects"
@@ -494,7 +507,8 @@ class PhoneRangeDataSource(
                     }
                 }
             },
-            totalResolv = { budget?.resolveCount() ?: 0 }
+            totalResolv = { budget?.resolveCount() ?: 0 },
+            clientTag = clientTagForRecover()
         )
         perAttemptUrlOverride = null
         if (outcome.ok) {
@@ -503,10 +517,18 @@ class PhoneRangeDataSource(
                 stickyResolvedUrl = outcome.winningUrl
                 recoveryHooks?.putStickyUrl(track, outcome.winningUrl)
             }
+            val resolvedClient = outcome.resolve?.client.orEmpty()
+            if (resolvedClient.isNotBlank()) {
+                resolvedClientTag = resolvedClient
+                recoveryHooks?.putStickyClient(track, resolvedClient)
+            }
             return true
         }
         throw lastError
     }
+
+    /** v1.47: [PHONE_RECOVER] c= 에 넣을 현재(회전 반영) 클라이언트 태그. */
+    private fun clientTagForRecover(): String = currentClientTag().ifBlank { "none" }
 
     /** 한 번의 복구 시도에서 실제로 openChunk 를 열어 결과를 [RangeRetryRules.AttemptResult] 로 돌려줍니다. */
     private fun tryOpenForAttempt(
@@ -532,7 +554,15 @@ class PhoneRangeDataSource(
             RangeRetryRules.AttemptResult(false, err.responseCode, PlaybackDebugLog.hostTagOf(lastFinalUrl ?: targetUrl))
         } catch (err: IOException) {
             onError(err)
-            RangeRetryRules.AttemptResult(false, -2, PlaybackDebugLog.hostTagOf(lastFinalUrl ?: targetUrl))
+            // v1.47: code=-2(HTTP 코드 아닌 예외)에도 예외 클래스명만 짧게 남깁니다(메시지·URL·IP 금지).
+            RangeRetryRules.AttemptResult(
+                false, -2, PlaybackDebugLog.hostTagOf(lastFinalUrl ?: targetUrl), RangeRetryRules.errorTagOf(err)
+            )
+        } catch (err: Exception) {
+            onError(err)
+            RangeRetryRules.AttemptResult(
+                false, -2, PlaybackDebugLog.hostTagOf(lastFinalUrl ?: targetUrl), RangeRetryRules.errorTagOf(err)
+            )
         }
     }
 

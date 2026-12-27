@@ -49,7 +49,9 @@ sealed class ServerResolveOutcome {
         val qualityLabel: String,
         val kind: String,
         val qualities: List<QualityOption>,
-        val httpHeaders: Map<String, String>
+        val httpHeaders: Map<String, String>,
+        /** v1.47: PHONE InnerTube 성공 결과를 캐시에서 되살릴 때 클라이언트 태그 유지(서버 Stage 0 은 빈 값). */
+        val client: String = ""
     ) : ServerResolveOutcome()
 
     data class Failure(

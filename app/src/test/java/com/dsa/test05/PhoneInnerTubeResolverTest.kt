@@ -266,11 +266,12 @@ class PhoneInnerTubeResolverTest {
             PhoneInnerTubeResolver.buildSapisidHash(sapisid, PhoneInnerTubeResolver.ORIGIN, nowSec),
             call.headers["Authorization"]
         )
-        assertEquals("1", call.headers["X-YouTube-Client-Name"])
-        assertEquals("2.20250312.01.00", call.headers["X-YouTube-Client-Version"])
+        // v1.47 우선순위 1순위는 TVHTML5 입니다.
+        assertEquals("7", call.headers["X-YouTube-Client-Name"])
+        assertEquals(PhoneInnerTubeResolver.TV_CLIENT_VERSION, call.headers["X-YouTube-Client-Version"])
         assertEquals("https://www.youtube.com", call.headers["Origin"])
         assertEquals("https://www.youtube.com/", call.headers["Referer"])
-        assertEquals("https://www.youtube.com", call.headers["X-Origin"])
+        assertNull(call.headers["X-Origin"])
         assertEquals(PhoneInnerTubeResolver.CLIENTS[0].userAgent, call.headers["User-Agent"])
 
         val body = JSONObject(call.body)
@@ -278,32 +279,38 @@ class PhoneInnerTubeResolverTest {
         assertTrue(body.getBoolean("contentCheckOk"))
         assertTrue(body.getBoolean("racyCheckOk"))
         val client = body.getJSONObject("context").getJSONObject("client")
-        assertEquals("WEB", client.getString("clientName"))
-        assertEquals("2.20250312.01.00", client.getString("clientVersion"))
+        assertEquals("TVHTML5", client.getString("clientName"))
+        assertEquals(PhoneInnerTubeResolver.TV_CLIENT_VERSION, client.getString("clientVersion"))
 
         assertEquals(PhoneInnerTubeResolver.CONNECT_TIMEOUT_MS, call.connectMs)
         assertEquals(PhoneInnerTubeResolver.READ_TIMEOUT_MS, call.readMs)
     }
 
     @Test
-    fun clientOrderIsWebThenMwebThenTvhtml5() {
+    fun clientOrderIsTvhtml5ThenMwebThenWebThenWebCreator() {
         val (clock, fetcher) = allClients(cipherOnlyJson(), 100L)
         val outcome = resolveWith(fetcher, clock)
         assertTrue(outcome is PhoneInnerTubeOutcome.Failure)
 
-        assertEquals(3, fetcher.calls.size)
-        assertEquals(listOf("1", "2", "7"), fetcher.calls.map { it.headers["X-YouTube-Client-Name"] })
+        assertEquals(4, fetcher.calls.size)
+        assertEquals(listOf("7", "2", "1", "62"), fetcher.calls.map { it.headers["X-YouTube-Client-Name"] })
         assertEquals(
-            listOf("2.20250312.01.00", "2.20250312.01.00", "7.20250312.16.00"),
+            listOf(
+                PhoneInnerTubeResolver.TV_CLIENT_VERSION,
+                PhoneInnerTubeResolver.WEB_CLIENT_VERSION,
+                PhoneInnerTubeResolver.WEB_CLIENT_VERSION,
+                PhoneInnerTubeResolver.WEB_CREATOR_CLIENT_VERSION
+            ),
             fetcher.calls.map { it.headers["X-YouTube-Client-Version"] }
         )
-        assertEquals(listOf("WEB", "MWEB", "TVHTML5"), fetcher.calls.map {
+        assertEquals(listOf("TVHTML5", "MWEB", "WEB", "WEB_CREATOR"), fetcher.calls.map {
             JSONObject(it.body).getJSONObject("context").getJSONObject("client").getString("clientName")
         })
-        // X-Origin 은 WEB 요청에만 붙입니다.
-        assertEquals("https://www.youtube.com", fetcher.calls[0].headers["X-Origin"])
+        // X-Origin 은 WEB / WEB_CREATOR 요청에만 붙입니다.
+        assertNull(fetcher.calls[0].headers["X-Origin"])
         assertNull(fetcher.calls[1].headers["X-Origin"])
-        assertNull(fetcher.calls[2].headers["X-Origin"])
+        assertEquals("https://www.youtube.com", fetcher.calls[2].headers["X-Origin"])
+        assertEquals("https://www.youtube.com", fetcher.calls[3].headers["X-Origin"])
         // 모든 요청에 쿠키·SAPISIDHASH·Origin/Referer 가 들어갑니다.
         fetcher.calls.forEach { call ->
             assertEquals(cookie, call.headers["Cookie"])
@@ -330,7 +337,7 @@ class PhoneInnerTubeResolverTest {
         assertEquals(1080, ok.height)
         assertEquals("1080p", ok.qualityLabel)
         assertEquals("merged", ok.kind)
-        assertEquals("WEB", ok.client)
+        assertEquals("TVHTML5", ok.client)
         assertEquals(480L, ok.elapsedMs)
         assertEquals("OK_1080p_480ms", PhoneInnerTubeResolver.diagToken(ok))
 
@@ -395,10 +402,10 @@ class PhoneInnerTubeResolverTest {
         assertTrue(outcome is PhoneInnerTubeOutcome.Failure)
         val f = outcome as PhoneInnerTubeOutcome.Failure
         assertEquals("LOW_RES_ONLY", f.status)
-        assertEquals(150L, f.elapsedMs)
-        assertEquals("TVHTML5", f.client)
-        assertEquals(3, fetcher.calls.size)
-        assertEquals("LOW_RES_ONLY_150ms", PhoneInnerTubeResolver.diagToken(f))
+        assertEquals(200L, f.elapsedMs)
+        assertEquals("WEB_CREATOR", f.client)
+        assertEquals(4, fetcher.calls.size)
+        assertEquals("LOW_RES_ONLY_200ms", PhoneInnerTubeResolver.diagToken(f))
     }
 
     @Test
@@ -408,9 +415,9 @@ class PhoneInnerTubeResolverTest {
         assertTrue(outcome is PhoneInnerTubeOutcome.Failure)
         val f = outcome as PhoneInnerTubeOutcome.Failure
         assertEquals("CIPHER_ONLY", f.status)
-        assertEquals(390L, f.elapsedMs)
-        assertEquals("CIPHER_ONLY_390ms", PhoneInnerTubeResolver.diagToken(f))
-        assertEquals(3, fetcher.calls.size)
+        assertEquals(520L, f.elapsedMs)
+        assertEquals("CIPHER_ONLY_520ms", PhoneInnerTubeResolver.diagToken(f))
+        assertEquals(4, fetcher.calls.size)
     }
 
     @Test
@@ -420,7 +427,7 @@ class PhoneInnerTubeResolverTest {
         val outcome = resolveWith(fetcher, clock)
         assertTrue(outcome is PhoneInnerTubeOutcome.Failure)
         assertEquals("LOGIN_REQUIRED", (outcome as PhoneInnerTubeOutcome.Failure).status)
-        assertEquals("LOGIN_REQUIRED_300ms", PhoneInnerTubeResolver.diagToken(outcome))
+        assertEquals("LOGIN_REQUIRED_400ms", PhoneInnerTubeResolver.diagToken(outcome))
     }
 
     @Test
@@ -448,6 +455,7 @@ class PhoneInnerTubeResolverTest {
             listOf(
                 ServerHttpResult(statusCode = 403, body = "forbidden") to 60L,
                 ServerHttpResult(statusCode = 403, body = "forbidden") to 60L,
+                ServerHttpResult(statusCode = 401, body = "unauthorized") to 60L,
                 ServerHttpResult(statusCode = 401, body = "unauthorized") to 60L
             )
         )
@@ -456,9 +464,9 @@ class PhoneInnerTubeResolverTest {
         val f = outcome as PhoneInnerTubeOutcome.Failure
         assertEquals("HTTP_ERR", f.status)
         assertEquals(401, f.httpStatus)
-        assertEquals(180L, f.elapsedMs)
-        assertEquals("HTTP_ERR_180ms", PhoneInnerTubeResolver.diagToken(f))
-        assertEquals(3, fetcher.calls.size)
+        assertEquals(240L, f.elapsedMs)
+        assertEquals("HTTP_ERR_240ms", PhoneInnerTubeResolver.diagToken(f))
+        assertEquals(4, fetcher.calls.size)
     }
 
     @Test
@@ -537,7 +545,7 @@ class PhoneInnerTubeResolverTest {
         val (clock, fetcher) = allClients("not json at all", 20L)
         val outcome = resolveWith(fetcher, clock)
         assertEquals("ERROR", (outcome as PhoneInnerTubeOutcome.Failure).status)
-        assertEquals(3, fetcher.calls.size)
+        assertEquals(4, fetcher.calls.size)
 
         val (clock2, fetcher2) = allClients(playerJson(status = "OK", withStreaming = false), 20L)
         val outcome2 = resolveWith(fetcher2, clock2)
@@ -552,8 +560,8 @@ class PhoneInnerTubeResolverTest {
         assertTrue(outcome is PhoneInnerTubeOutcome.Failure)
         val f = outcome as PhoneInnerTubeOutcome.Failure
         assertEquals("ERROR", f.status)
-        assertEquals("ERROR_90ms", PhoneInnerTubeResolver.diagToken(f))
-        assertEquals(3, fetcher.calls.size)
+        assertEquals("ERROR_120ms", PhoneInnerTubeResolver.diagToken(f))
+        assertEquals(4, fetcher.calls.size)
     }
 
     // ---------------------------------------------------------------- preferHeight
@@ -706,6 +714,137 @@ class PhoneInnerTubeResolverTest {
         assertEquals(3_500L, PhoneInnerTubeResolver.TOTAL_BUDGET_MS)
         assertEquals(720, PhoneInnerTubeResolver.MIN_HD_HEIGHT)
         assertEquals(2160, PhoneInnerTubeResolver.MAX_HEIGHT_CAP)
-        assertEquals(listOf("WEB", "MWEB", "TVHTML5"), PhoneInnerTubeResolver.CLIENTS.map { it.clientName })
+        assertEquals(
+            listOf("TVHTML5", "MWEB", "WEB", "WEB_CREATOR"),
+            PhoneInnerTubeResolver.CLIENTS.map { it.clientName }
+        )
+    }
+
+    // ---------------------------------------------------------------- v1.47 클라이언트 우선순위·회전
+
+    private fun clientNameOf(call: FakeFetcher.Call): String =
+        JSONObject(call.body).getJSONObject("context").getJSONObject("client").getString("clientName")
+
+    @Test
+    fun v147PriorityPicksTvhtml5FirstAndFallsThroughInOrder() {
+        // 1) 모든 클라이언트가 200 HD 응답을 주면 1순위 TVHTML5 하나만 요청하고 선택합니다.
+        val clock1 = FakeClock()
+        val fetcher1 = FakeFetcher(clock1, listOf(okResult(hdMergedJson(1080)) to 100L))
+        val first = resolveWith(fetcher1, clock1)
+        assertTrue(first is PhoneInnerTubeOutcome.Success)
+        assertEquals("TVHTML5", (first as PhoneInnerTubeOutcome.Success).client)
+        assertEquals(1, fetcher1.calls.size)
+        assertEquals(listOf("TVHTML5"), fetcher1.calls.map { clientNameOf(it) })
+
+        // 2) 앞선 후보가 403이면 정확히 TVHTML5 → MWEB → WEB → WEB_CREATOR 순으로 넘어갑니다.
+        val clock2 = FakeClock()
+        val seen = ArrayList<String>()
+        val fetcher2 = PhoneInnerTubeFetcher { _, _, body, _, _ ->
+            val name = JSONObject(body).getJSONObject("context").getJSONObject("client").getString("clientName")
+            synchronized(seen) { seen.add(name) }
+            clock2.now += 30L
+            if (name == "WEB_CREATOR") ServerHttpResult(statusCode = 200, body = hdMergedJson(1080))
+            else ServerHttpResult(statusCode = 403, body = "forbidden")
+        }
+        val second = resolveWith(fetcher2, clock2)
+        assertTrue(second is PhoneInnerTubeOutcome.Success)
+        assertEquals("WEB_CREATOR", (second as PhoneInnerTubeOutcome.Success).client)
+        assertEquals(listOf("TVHTML5", "MWEB", "WEB", "WEB_CREATOR"), seen)
+    }
+
+    @Test
+    fun v147ParallelResolutionStillAdoptsHighestPriorityClient() {
+        // 실제 앱 경로(parallel=true): 아래 후보가 먼저 응답해도 1순위 TVHTML5 결과를 채택해야 합니다.
+        val clock = FakeClock()
+        val calls = java.util.Collections.synchronizedList(ArrayList<String>())
+        val fetcher = PhoneInnerTubeFetcher { _, _, body, _, _ ->
+            val name = JSONObject(body).getJSONObject("context").getJSONObject("client").getString("clientName")
+            calls.add(name)
+            if (name != "TVHTML5") Thread.sleep(5L)
+            else Thread.sleep(120L)
+            ServerHttpResult(statusCode = 200, body = hdMergedJson(1080))
+        }
+        val outcome = PhoneInnerTubeResolver.resolve(
+            videoId = videoId,
+            cookieHeader = cookie,
+            nowSec = nowSec,
+            fetcher = fetcher,
+            clock = clock::read,
+            parallel = true
+        )
+        assertTrue(outcome is PhoneInnerTubeOutcome.Success)
+        assertEquals("TVHTML5", (outcome as PhoneInnerTubeOutcome.Success).client)
+        assertTrue("calls=$calls", calls.contains("TVHTML5"))
+    }
+
+    @Test
+    fun v147ReResolveExcludesFailedClientsAndRotatesThroughCandidates() {
+        fun nextAfter(excluded: Set<String>): String {
+            val clock = FakeClock()
+            val fetcher = FakeFetcher(clock, listOf(okResult(hdMergedJson(1080)) to 50L))
+            val outcome = PhoneInnerTubeResolver.resolve(
+                videoId = videoId,
+                cookieHeader = cookie,
+                nowSec = nowSec,
+                fetcher = fetcher,
+                clock = clock::read,
+                excludeClients = excluded
+            )
+            assertTrue(outcome is PhoneInnerTubeOutcome.Success)
+            assertEquals(1, fetcher.calls.size)
+            return (outcome as PhoneInnerTubeOutcome.Success).client
+        }
+
+        assertEquals("MWEB", nextAfter(setOf("TVHTML5")))
+        assertEquals("WEB", nextAfter(setOf("TVHTML5", "MWEB")))
+        assertEquals("WEB_CREATOR", nextAfter(setOf("TVHTML5", "MWEB", "WEB")))
+        // 넷 다 썼으면 전체 순서로 순환합니다.
+        assertEquals("TVHTML5", nextAfter(setOf("TVHTML5", "MWEB", "WEB", "WEB_CREATOR")))
+    }
+
+    @Test
+    fun v147RecoveryHooksTrackUsedClientsAndAdvanceRotation() {
+        val hooks = PhoneRecoveryHooks()
+        hooks.markClientUsed("TVHTML5")
+        assertEquals(setOf("TVHTML5"), hooks.usedClientSet())
+
+        fun resolveWithUsed(): String {
+            val clock = FakeClock()
+            val fetcher = FakeFetcher(clock, listOf(okResult(hdMergedJson(1080)) to 50L))
+            val outcome = PhoneInnerTubeResolver.resolve(
+                videoId = videoId,
+                cookieHeader = cookie,
+                nowSec = nowSec,
+                fetcher = fetcher,
+                clock = clock::read,
+                excludeClients = hooks.usedClientSet()
+            )
+            assertTrue(outcome is PhoneInnerTubeOutcome.Success)
+            val client = (outcome as PhoneInnerTubeOutcome.Success).client
+            hooks.markClientUsed(client)
+            return client
+        }
+        assertEquals("MWEB", resolveWithUsed())
+        assertEquals("WEB", resolveWithUsed())
+        assertEquals(setOf("TVHTML5", "MWEB", "WEB"), hooks.usedClientSet())
+
+        hooks.putStickyUrl("video", "https://rr2.example/videoplayback?itag=137")
+        hooks.putStickyClient("video", "WEB")
+        assertEquals("WEB", hooks.stickyClient("video"))
+        hooks.clearStickyUrls()
+        assertNull(hooks.stickyClient("video"))
+        assertTrue(hooks.usedClientSet().isEmpty())
+    }
+
+    @Test
+    fun v147ClientTagIsShortAndSafeForLogs() {
+        assertEquals("TVHTML5", PhoneInnerTubeResolver.clientTagOf("TVHTML5"))
+        assertEquals("WEB_CREATOR", PhoneInnerTubeResolver.clientTagOf(" web_creator "))
+        assertEquals("none", PhoneInnerTubeResolver.clientTagOf(null))
+        assertEquals("none", PhoneInnerTubeResolver.clientTagOf("  "))
+        val dirty = PhoneInnerTubeResolver.clientTagOf("https://evil.example/cookie=1")
+        assertTrue(dirty.length <= 12)
+        assertFalse(dirty.contains("/"))
+        assertFalse(dirty.contains("="))
     }
 }

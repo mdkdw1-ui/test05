@@ -60,8 +60,13 @@ object RangeRetryRules {
     /** 복구 한 단계. label 은 로그의 `step=` 값(retry/512k/256k/128k/resolve). */
     data class Step(val label: String, val chunkSize: Long, val kind: StepKind)
 
-    /** 한 번의 시도 결과(시도 람다가 돌려줌). code <= 0 은 연결 오류. */
-    data class AttemptResult(val ok: Boolean, val code: Int, val hostTag: String)
+    /** 한 번의 시도 결과(시도 람다가 돌려줌). code <= 0 은 연결 오류. v1.47 err = 예외 클래스 짧은 태그. */
+    data class AttemptResult(
+        val ok: Boolean,
+        val code: Int,
+        val hostTag: String,
+        val err: String = ""
+    )
 
     /** 실제 시도 기록(로그용). */
     data class Attempt(
@@ -71,7 +76,8 @@ object RangeRetryRules {
         val code: Int,
         val hostTag: String,
         val ms: Long,
-        val backoffMs: Long = 0L
+        val backoffMs: Long = 0L,
+        val err: String = ""
     )
 
     /** 3단계 URL 재해석 요청(같은 영상·트랙·itag 의 새 URL 을 요청). */
@@ -83,7 +89,9 @@ object RangeRetryRules {
         val url: String? = null,
         val ms: Long = 0L,
         val matchedBy: String = "none",
-        val status: String = ""
+        val status: String = "",
+        /** v1.47: 이 URL 을 재해석한 InnerTube 클라이언트(짧은 태그). */
+        val client: String = ""
     )
 
     /** [RNG_RESOLVE] 로그용 안전 요약(URL·서명 원문 없음). */
@@ -93,7 +101,8 @@ object RangeRetryRules {
         val newHost: Boolean,
         val newSig: Boolean,
         val matchedBy: String,
-        val status: String
+        val status: String,
+        val client: String = ""
     )
 
     /** 복구 파이프라인 실행 결과. ok=false 면 winningStep=null. */
@@ -109,6 +118,18 @@ object RangeRetryRules {
     )
 
     // ------------------------------------------------------------ URL 안전 헬퍼
+
+    /**
+     * v1.47: 예외의 짧은 클래스명만 로그용으로 돌려줍니다(최대 24자).
+     * 메시지·URL·IP 는 절대 포함하지 않습니다: 예) SocketTimeoutException, UnknownHostException.
+     */
+    fun errorTagOf(e: Throwable?): String {
+        if (e == null) return ""
+        val raw = e.javaClass.simpleName.takeIf { it.isNotBlank() }
+            ?: e.javaClass.name.substringAfterLast('.')
+        val safe = raw.filter { it.isLetterOrDigit() || it == '_' }.take(24)
+        return safe.ifBlank { "Unknown" }
+    }
 
     /** URL 의 호스트(소문자). 파싱 실패·빈 값은 "". 원본 IP 는 다루지 않습니다. */
     fun hostOf(url: String?): String {
@@ -281,7 +302,9 @@ object RangeRetryRules {
         totalResolv: () -> Int = { 0 },
         log: (String, String) -> Unit = { tag, msg -> PlaybackDebugLog.add(tag, msg) },
         maxTotalMs: Long = MAX_RECOVERY_TOTAL_MS,
-        maxAttempts: Int = MAX_RECOVERY_ATTEMPTS
+        maxAttempts: Int = MAX_RECOVERY_ATTEMPTS,
+        /** v1.47: 현재 URL 을 해석한 InnerTube 클라이언트 짧은 태그([PHONE_RECOVER] c=). */
+        clientTag: String = ""
     ): Outcome {
         val startMs = clockMs()
         val itag = itagOf(currentUrl)
@@ -316,7 +339,8 @@ object RangeRetryRules {
                 "PHONE_RECOVER",
                 recoverSummaryMessage(
                     track, itag, pos, stepLabel, ok, out.totalMs,
-                    totalResolv(), resolveInfo?.ms ?: 0L
+                    totalResolv(), resolveInfo?.ms ?: 0L,
+                    (resolveInfo?.client?.ifBlank { clientTag } ?: clientTag).ifBlank { "none" }
                 )
             )
             return out
@@ -326,7 +350,7 @@ object RangeRetryRules {
             val t0 = clockMs()
             val r = attempt(step, urlOverride)
             val ms = (clockMs() - t0).coerceAtLeast(0L)
-            val a = Attempt(attempts.size + 1, step, r.ok, r.code, r.hostTag, ms, backoffMs)
+            val a = Attempt(attempts.size + 1, step, r.ok, r.code, r.hostTag, ms, backoffMs, r.err)
             attempts.add(a)
             lastCode = r.code
             lastStep = step
@@ -374,7 +398,8 @@ object RangeRetryRules {
                 newHost = newHost,
                 newSig = newSig,
                 matchedBy = res.matchedBy.ifBlank { "none" },
-                status = res.status.ifBlank { if (okUrl) "OK" else "FAIL" }
+                status = res.status.ifBlank { if (okUrl) "OK" else "FAIL" },
+                client = res.client
             )
             resolveInfo = info
             log("RNG_RESOLVE", resolveLogMessage(info, track, itag))
@@ -409,7 +434,8 @@ object RangeRetryRules {
             .append(" len=").append(a.step.chunkSize)
         if (a.backoffMs > 0L) sb.append(" backoffMs=").append(a.backoffMs)
         sb.append(" code=").append(a.code)
-            .append(" host=").append(a.hostTag)
+        if (a.err.isNotBlank()) sb.append(" err=").append(a.err.take(24))
+        sb.append(" host=").append(a.hostTag)
             .append(" ms=").append(a.ms)
             .append(" ok=").append(if (a.ok) 1 else 0)
         return sb.toString()
@@ -419,7 +445,8 @@ object RangeRetryRules {
     fun resolveLogMessage(info: ResolveInfo, track: String, itag: String): String =
         "track=$track itag=$itag ok=${if (info.ok) 1 else 0} ms=${info.ms} " +
             "newHost=${if (info.newHost) 1 else 0} newSig=${if (info.newSig) 1 else 0} " +
-            "match=${info.matchedBy.ifBlank { "none" }} status=${info.status.ifBlank { "none" }}"
+            "match=${info.matchedBy.ifBlank { "none" }} status=${info.status.ifBlank { "none" }} " +
+            "c=${info.client.ifBlank { "none" }}"
 
     /** [PHONE_RECOVER] 한 줄 요약. */
     fun recoverSummaryMessage(
@@ -430,10 +457,11 @@ object RangeRetryRules {
         ok: Boolean,
         ms: Long,
         totalResolv: Int,
-        resolvMs: Long
+        resolvMs: Long,
+        clientTag: String = ""
     ): String =
         "track=$track itag=$itag pos=$pos step=$step ok=${if (ok) 1 else 0} " +
-            "ms=$ms totalResolv=$totalResolv resolvMs=$resolvMs"
+            "ms=$ms totalResolv=$totalResolv resolvMs=$resolvMs c=${clientTag.ifBlank { "none" }}"
 
     /** [PROBE_1M] 프로브 실행 여부. 비활성이면 어떤 조건에서도 실행하지 않습니다. */
     fun shouldRunProbe1M(enabled: Boolean, track: String, url: String, videoId: String): Boolean {
@@ -483,6 +511,9 @@ class PhoneRecoveryHooks(
     val on403: ((track: String, itag: String, pos: Long, stage: String) -> Unit)? = null
 ) {
     private val stickyUrls = ConcurrentHashMap<String, String>()
+    private val stickyClients = ConcurrentHashMap<String, String>()
+    /** v1.47: 이 영상에서 이미 스트림 403을 낸(재해석에서 제외할) 클라이언트 이름들. */
+    private val usedClients = ConcurrentHashMap.newKeySet<String>()
 
     fun stickyUrl(track: String): String? = stickyUrls[track]?.takeIf { it.isNotBlank() }
 
@@ -490,7 +521,25 @@ class PhoneRecoveryHooks(
         if (url.isNotBlank()) stickyUrls[track] = url
     }
 
+    /** v1.47: 그 트랙의 현재 URL 을 재해석한 클라이언트 태그(회전 후 RNG_OPEN 로그용). */
+    fun stickyClient(track: String): String? = stickyClients[track]?.takeIf { it.isNotBlank() }
+
+    fun putStickyClient(track: String, client: String) {
+        if (client.isNotBlank()) stickyClients[track] = client
+    }
+
+    /** v1.47: 써 본 클라이언트를 기록합니다(초기 선택 + 성공한 재해석 클라이언트). */
+    fun markClientUsed(client: String) {
+        val c = client.trim()
+        if (c.isNotEmpty()) usedClients.add(c)
+    }
+
+    /** v1.47: 재해석 시 제외할 이미 써 본 클라이언트 집합. */
+    fun usedClientSet(): Set<String> = usedClients.toSet()
+
     fun clearStickyUrls() {
         stickyUrls.clear()
+        stickyClients.clear()
+        usedClients.clear()
     }
 }
