@@ -347,7 +347,10 @@ object PhoneInnerTubeResolver {
                 allowFastStart360 = fastStart360
             )
             val outcome = fetched.first
-            if (outcome is PhoneInnerTubeOutcome.Success) return outcome
+            if (outcome is PhoneInnerTubeOutcome.Success) {
+                // v1.50: st=OK 평문 URL 의 원문 n 파라미터를 채택 직전에 변환합니다.
+                return adoptPlainSuccess(id, outcome, decipher, startMs, clock)
+            }
             val failure = outcome as PhoneInnerTubeOutcome.Failure
             if (decipher != null && fetched.second != null &&
                 (failure.status == STATUS_CIPHER_ONLY || failure.status == STATUS_LOW_RES_ONLY)
@@ -450,7 +453,8 @@ object PhoneInnerTubeResolver {
                 val outcome = pair.first
                 if (outcome is PhoneInnerTubeOutcome.Success) {
                     // 앞선 우선순위 후보들이 모두 실패했고 이 후보가 최초 성공 → 즉시 채택.
-                    return outcome.copy(elapsedMs = elapsed(startMs, clock()))
+                    // v1.50: st=OK 평문 URL 의 원문 n 파라미터를 채택 직전에 변환합니다.
+                    return adoptPlainSuccess(videoId, outcome, decipher, startMs, clock)
                 }
                 val failure = outcome as PhoneInnerTubeOutcome.Failure
                 failures.add(failure)
@@ -521,6 +525,54 @@ object PhoneInnerTubeResolver {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    /**
+     * v1.50: `st=OK` 평문 URL 응답을 채택하기 직전에, 아직 변환되지 않은 `n=`(스로틀링) 파라미터를
+     * CIPHER_ONLY 경로([PhoneCipherHelper.selectAndDecipher] → resolveFormatUrl)와 같은 [decipher] 로 변환합니다.
+     *
+     * 2026-12-28 01:20 실기기 로그에서 TVHTML5 `st=OK` 의 itag=18 평문 URL 은 `nLen=16`(원문) 이라
+     * EJS_S 없이 pos=0 부터 403 이 났고, EJS 를 거친 CIPHER_ONLY 경로(nLen=14)만 206 으로 재생됐습니다.
+     * `n=` 이 없거나 decipher 가 null, 변환 실패 시에는 기존 URL 을 그대로 유지합니다.
+     */
+    private fun adoptPlainSuccess(
+        videoId: String,
+        outcome: PhoneInnerTubeOutcome.Success,
+        decipher: PhoneCipherDecipher?,
+        startMs: Long,
+        clock: () -> Long
+    ): PhoneInnerTubeOutcome.Success {
+        if (decipher == null) return outcome.copy(elapsedMs = elapsed(startMs, clock()))
+        val sel = outcome.selection
+        val newSel: StreamSelection = when (sel) {
+            is StreamSelection.Progressive ->
+                sel.copy(url = PhoneCipherHelper.deobfuscateNIfPresent(sel.url, videoId, decipher))
+            is StreamSelection.Merged -> sel.copy(
+                videoUrl = PhoneCipherHelper.deobfuscateNIfPresent(sel.videoUrl, videoId, decipher),
+                audioUrl = PhoneCipherHelper.deobfuscateNIfPresent(sel.audioUrl, videoId, decipher)
+            )
+            is StreamSelection.WebFallback -> sel
+        }
+        val prog = outcome.progressive
+        val newProg: StreamSelection.Progressive? = when {
+            prog == null -> null
+            sel is StreamSelection.Progressive && prog == sel -> newSel as StreamSelection.Progressive
+            else -> prog.copy(url = PhoneCipherHelper.deobfuscateNIfPresent(prog.url, videoId, decipher))
+        }
+        if (newSel != sel || newProg != prog) {
+            val sampleUrl = when (newSel) {
+                is StreamSelection.Progressive -> newSel.url
+                is StreamSelection.Merged -> newSel.videoUrl
+                is StreamSelection.WebFallback -> ""
+            }
+            PlaybackDebugLog.add(
+                "PHONE_N",
+                "c=${clientTagOf(outcome.client)} h=${outcome.height} fs=${if (outcome.fastStart) 1 else 0} " +
+                    "n=1 p=[${PlaybackDebugLog.summarizeUrl(sampleUrl)}]"
+            )
+            return outcome.copy(selection = newSel, progressive = newProg, elapsedMs = elapsed(startMs, clock()))
+        }
+        return outcome.copy(elapsedMs = elapsed(startMs, clock()))
     }
 
     private fun failurePriority(status: String): Int = when (status) {

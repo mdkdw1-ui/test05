@@ -435,6 +435,22 @@ object PhoneCipherHelper {
 
     private val N_KV_REGEX = Regex("([?&])n=([^&#]+)")
 
+    /**
+     * v1.50: `st=OK` 평문 URL 에도 변환 전 `n=`(스로틀링) 파라미터가 그대로 들어 있어
+     * (2026-12-28 01:20 실기기 로그: EJS_S 없이 `nLen=16` 원문으로 pos=0 403) 206 대신 403 이 났습니다.
+     * CIPHER_ONLY 경로([resolveFormatUrl])와 같은 규칙으로 `n=` 이 있으면 [decipher] 로 변환해 돌려줍니다.
+     * `n=` 이 없거나 [decipher] 가 null, 변환 실패 시에는 원래 URL 을 그대로 유지합니다(기존 동작 보존).
+     */
+    fun deobfuscateNIfPresent(url: String, videoId: String, decipher: PhoneCipherDecipher?): String {
+        if (decipher == null || url.isBlank()) return url
+        if (!N_PARAM_REGEX.containsMatchIn(url)) return url
+        return try {
+            decipher.deobfuscateThrottling(videoId, url).ifBlank { url }
+        } catch (_: Throwable) {
+            url
+        }
+    }
+
     private fun resolvePairWithEjsBatch(
         video: CipherFormat,
         audio: CipherFormat,
