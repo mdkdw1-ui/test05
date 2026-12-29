@@ -156,6 +156,9 @@ class VideoPlayerActivity : AppCompatActivity() {
     private val policy = PlayerFallbackPolicy()
     private var fallbackInProgress = false
     private var destroyed = false
+    /** v1.51: 숨김·삭제 표시 영구 저장소와 “삭제된 영상” 확인 다이얼로그 1회 처리 플래그. */
+    private var deletedStore: DeletedVideoStore? = null
+    private var deletedHandled = false
     private var userSeeking = false
 
     // 스트림 추출 상태
@@ -212,6 +215,7 @@ class VideoPlayerActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         EjsWebViewCipherDecipher.init(applicationContext)
         TvHotspotProxyServer.init(applicationContext)
+        deletedStore = DeletedVideoStore(applicationContext)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.TRANSPARENT
@@ -829,6 +833,20 @@ class VideoPlayerActivity : AppCompatActivity() {
                 onExtractionAttemptFailed()
             }
 
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse
+            ) {
+                if (destroyed || !awaitingExtraction || !request.isForMainFrame) return
+                // v1.51: 유튜브 watch 페이지의 404 만 “영상 없음(삭제)” 신호로 봅니다. 403·5xx 는 기존 대로 재시도합니다.
+                if (DeletedVideoRules.isDeletedHttpStatus(errorResponse.statusCode, request.url?.toString())) {
+                    awaitingExtraction = false
+                    PlaybackDebugLog.add("EXTRACT", "http404 id=$currentVideoId")
+                    handleVideoDeleted("web_404")
+                }
+            }
+
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                 if (!destroyed && awaitingExtraction) onExtractionAttemptFailed()
                 return true
@@ -900,6 +918,8 @@ class VideoPlayerActivity : AppCompatActivity() {
         currentTitle = playlistTitles.getOrElse(playlistIndex) { currentTitle }
         titleText.text = currentTitle
         updatePlaylistUi()
+        // v1.51: 영상이 바뀌거나 다시 시도하면 “삭제된 영상” 처리 상태를 새로 엽니다.
+        deletedHandled = false
 
         parsedJson = null
         currentSelection = null
@@ -1171,6 +1191,11 @@ class VideoPlayerActivity : AppCompatActivity() {
                 lastPhoneErrorDetail = safeDetail
                 PlaybackDebugLog.add("PHONE_FAIL", "id=$currentVideoId diag=$diag detail=$safeDetail ${EjsWebViewCipherDecipher.lastMetaSummary()}")
                 diagnostics = diagnostics.copy(phoneIT = diag, error = safeDetail)
+                // v1.51: 유튜브에서 삭제된 영상이면 더 내려가지 않고 “삭제된 영상” 확인 창을 띄웁니다.
+                if (outcome.status == PhoneInnerTubeResolver.STATUS_VIDEO_DELETED) {
+                    handleVideoDeleted("phone_itube")
+                    return
+                }
                 if (qualitySwitch) {
                     // 재생 중이던 화면은 그대로 두고 안내만 합니다.
                     toast("선택한 화질은 바로 재생할 수 없습니다")
@@ -1528,6 +1553,11 @@ class VideoPlayerActivity : AppCompatActivity() {
                     status = outcome.status,
                     error = CapturedStreamRules.sanitizeToken(outcome.serverError, CapturedStreamRules.MAX_ERROR_TOKEN_LEN)
                 )
+                // v1.51: 서버(yt-dlp)가 삭제를 확인해 주면 “삭제된 영상” 확인 창을 띄웁니다.
+                if (outcome.status == PrivateResolveClient.STATUS_VIDEO_DELETED) {
+                    handleVideoDeleted("server_ytdlp")
+                    return
+                }
                 if (qualitySwitch) {
                     // 재생 중이던 화면은 그대로 두고 안내만 합니다.
                     toast("선택한 화질은 서버에서 받을 수 없습니다")
@@ -1778,6 +1808,20 @@ class VideoPlayerActivity : AppCompatActivity() {
         parsedJson = json
         val parsed = StreamSelector.parse(json)
         val inv = StreamSelector.inventory(json)
+        // v1.51: 웹 페이지 플레이어 응답이 “삭제된 영상”(playabilityStatus ERROR + 삭제 사유)이면 확인 창을 띄웁니다.
+        if (parsed.found && !parsed.status.trim().equals("OK", ignoreCase = true) &&
+            DeletedVideoRules.isDeletedPlayerStatus(parsed.status, parsed.reason)
+        ) {
+            diagnostics = diagnostics.copy(
+                stage = "1",
+                status = DeletedVideoRules.STATUS_VIDEO_DELETED,
+                error = "DELETED",
+                extractFound = true
+            )
+            PlaybackDebugLog.add("EXTRACT", "deleted id=$currentVideoId st=${CapturedStreamRules.sanitizeToken(parsed.status)}")
+            handleVideoDeleted("web_stage1")
+            return
+        }
         diagnostics = diagnostics.copy(
             stage = "1",
             status = CapturedStreamRules.sanitizeToken(parsed.status).ifBlank { StreamSelector.REASON_NO_STREAMING_DATA },
@@ -2127,6 +2171,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     private fun retryCurrentVideo() {
         if (destroyed || isFinishing) return
         fallbackInProgress = false
+        deletedHandled = false
         noticeOverlay.visibility = View.GONE
         policy.onManualRetry()
         StreamPrefetchCache.invalidate(currentVideoId)
@@ -2139,6 +2184,48 @@ class VideoPlayerActivity : AppCompatActivity() {
         PlaybackDebugLog.add("RETRY", "manual id=$currentVideoId route_cleared=1")
         toast("다시 시도합니다")
         loadCurrentVideo()
+    }
+
+    /**
+     * v1.51: 유튜브에서 삭제된 영상으로 확인되면 더 진행하지 않고
+     * “유튜브에서 삭제된 영상입니다. 앱에서도 안 뜨게 할까요?” 확인 창을 띄웁니다.
+     * - 숨기기: videoId 를 영구 숨김 목록에 추가하고 재생 화면을 닫습니다(목록에서 즉시 사라짐).
+     * - 유지: 영상은 남기고 목록에 “삭제된 영상” 표시만 남깁니다.
+     */
+    private fun handleVideoDeleted(source: String) {
+        if (destroyed || isFinishing || deletedHandled) return
+        deletedHandled = true
+        val id = currentVideoId
+        PlaybackDebugLog.add("DELETED", "id=$id src=$source")
+        val store = deletedStore ?: DeletedVideoStore(applicationContext).also { deletedStore = it }
+        if (YouTubeParser.isValidVideoId(id)) store.markDeleted(id)
+        fallbackInProgress = true
+        cancelExtraction()
+        cancelPhoneInnerTube()
+        cancelStage0()
+        cancelBgUpgrade()
+        loadingOverlay.visibility = View.GONE
+        try {
+            player?.pause()
+        } catch (_: Exception) {
+        }
+        if (isFinishing || isDestroyed) return
+        AlertDialog.Builder(this)
+            .setTitle("삭제된 영상")
+            .setMessage("유튜브에서 삭제된 영상입니다. 앱에서도 안 뜨게 할까요?")
+            .setPositiveButton("숨기기") { _, _ ->
+                if (YouTubeParser.isValidVideoId(id)) store.hide(id)
+                toast("앱 목록에서 숨겼습니다")
+                if (!isFinishing) finish()
+            }
+            .setNegativeButton("유지") { _, _ ->
+                toast("앱 목록에 '삭제된 영상'으로 표시했습니다")
+                if (!isFinishing) finish()
+            }
+            .setOnCancelListener {
+                if (!isFinishing) finish()
+            }
+            .show()
     }
 
     private fun showNotice(title: String, message: String, hint: String, showButtons: Boolean) {
@@ -2734,7 +2821,7 @@ class VideoPlayerActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- 웹 폴백
 
     private fun triggerFallback(trigger: FallbackTrigger) {
-        if (destroyed || fallbackInProgress) return
+        if (destroyed || fallbackInProgress || deletedHandled) return
         syncCaptureDiagnostics()
         if (diagnostics.status.isBlank() || diagnostics.status == CapturedStreamRules.STATUS_OK ||
             diagnostics.status == CapturedStreamRules.STATUS_CAPTURING

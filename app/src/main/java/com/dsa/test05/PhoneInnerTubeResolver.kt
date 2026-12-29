@@ -108,6 +108,8 @@ object PhoneInnerTubeResolver {
     const val STATUS_HTTP_ERR = "HTTP_ERR"
     const val STATUS_TIMEOUT = "TIMEOUT"
     const val STATUS_ERROR = "ERROR"
+    /** v1.51: 유튜브에서 삭제·제거된 영상(playabilityStatus ERROR + 삭제 사유). */
+    const val STATUS_VIDEO_DELETED = DeletedVideoRules.STATUS_VIDEO_DELETED
 
     const val ORIGIN = "https://www.youtube.com"
     const val REFERER = "https://www.youtube.com/"
@@ -178,6 +180,7 @@ object PhoneInnerTubeResolver {
     private val KNOWN_DIAG_STATUSES = listOf(
         STATUS_NO_COOKIE,
         STATUS_CIPHER_ONLY,
+        STATUS_VIDEO_DELETED,
         STATUS_LOW_RES_ONLY,
         STATUS_LOGIN_REQUIRED,
         STATUS_BOT_CHECK,
@@ -361,6 +364,8 @@ object PhoneInnerTubeResolver {
                 )
                 if (solved is PhoneInnerTubeOutcome.Success) return solved
             }
+            // v1.51: 삭제는 다른 클라이언트 시도와 무관하게 확정 신호이므로 즉시 돌려줍니다.
+            if (failure.status == STATUS_VIDEO_DELETED) return failure
             if (failure.status == STATUS_TIMEOUT) return failure
             lastFailure = failure
         }
@@ -576,6 +581,7 @@ object PhoneInnerTubeResolver {
     }
 
     private fun failurePriority(status: String): Int = when (status) {
+        STATUS_VIDEO_DELETED -> -1
         STATUS_CIPHER_ONLY -> 0
         STATUS_LOW_RES_ONLY -> 1
         STATUS_BOT_CHECK -> 2
@@ -671,6 +677,12 @@ object PhoneInnerTubeResolver {
         val status = parsed.status.trim().uppercase(Locale.ROOT)
         val reason = parsed.reason.lowercase(Locale.ROOT)
         if (status != "OK") {
+            // v1.51: 유튜브에서 삭제·제거된 영상만 별도 상태로 확정합니다(비공개·지역·로그인/봇 확인은 제외).
+            if (DeletedVideoRules.isDeletedPlayerStatus(status, parsed.reason)) {
+                return PhoneInnerTubeOutcome.Failure(
+                    STATUS_VIDEO_DELETED, elapsedMs, 200, client.clientName, "DELETED"
+                )
+            }
             if (reason.contains("bot") || reason.contains("captcha") || reason.contains("robot")) {
                 return PhoneInnerTubeOutcome.Failure(STATUS_BOT_CHECK, elapsedMs, 200, client.clientName)
             }

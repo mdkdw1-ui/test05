@@ -20,6 +20,7 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -95,6 +96,9 @@ class YouTubeWebActivity : AppCompatActivity() {
     private var playlistIndex: Int = 0
     private var currentVideoId: String = ""
     private var trackingVideoId: String = ""
+    /** v1.51: 숨김·삭제 표시 저장소와 같은 영상에 대한 중복 확인 창 방지. */
+    private var deletedStore: DeletedVideoStore? = null
+    private var deletedPromptedForId: String = ""
     private var progressPolling: Boolean = false
 
     private val handler = Handler(Looper.getMainLooper())
@@ -106,6 +110,7 @@ class YouTubeWebActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_youtube_web)
         applySystemBarAppearance()
+        deletedStore = DeletedVideoStore(applicationContext)
 
         val root = findViewById<View>(R.id.webRoot)
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
@@ -251,6 +256,7 @@ class YouTubeWebActivity : AppCompatActivity() {
                     if (isPlaybackPage(url)) {
                         injectCleanMode(0)
                         startQualityBoost()
+                        checkDeletedPage(pageVideoId)
                     }
                 }
                 val pageTitle = view.title
@@ -269,6 +275,19 @@ class YouTubeWebActivity : AppCompatActivity() {
                 if (destroyed) return
                 if (!request.isForMainFrame) return
                 showError("인터넷 연결을 확인해 주세요.\n(${error.description})")
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse
+            ) {
+                if (destroyed || collectMode || !request.isForMainFrame) return
+                // v1.51: 유튜브 watch 페이지의 404 만 “영상 없음(삭제)” 신호로 봅니다. 403·5xx 는 무시합니다.
+                if (DeletedVideoRules.isDeletedHttpStatus(errorResponse.statusCode, request.url?.toString())) {
+                    val id = YouTubeParser.extractVideoId(request.url?.toString()).ifBlank { currentVideoId }
+                    promptDeletedDialog(id)
+                }
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
@@ -479,6 +498,68 @@ class YouTubeWebActivity : AppCompatActivity() {
         return lower.contains("youtube.com/watch") ||
             lower.contains("youtube.com/shorts/") ||
             lower.contains("youtube.com/live/")
+    }
+
+    // ---------------------------------------------------------------- v1.51 삭제된 영상 감지
+
+    /**
+     * 웹 재생 페이지가 뜬 뒤 `ytInitialPlayerResponse.playabilityStatus` 를 읽어
+     * 유튜브에서 삭제된 영상(ERROR + 삭제 사유)인지 확인합니다. 일시적 오류·비공개·지역 제한은 무시합니다.
+     */
+    private fun checkDeletedPage(videoId: String) {
+        if (destroyed || collectMode) return
+        val id = videoId.trim().ifBlank { currentVideoId }
+        if (id.isBlank() || id == deletedPromptedForId) return
+        handler.postDelayed({
+            if (destroyed || collectMode) return@postDelayed
+            try {
+                webView.evaluateJavascript(PLAYER_STATUS_JS) { raw ->
+                    if (destroyed || collectMode) return@evaluateJavascript
+                    val json = parseEvaluatedJsonString(raw) ?: return@evaluateJavascript
+                    if (!json.optBoolean("found", false)) return@evaluateJavascript
+                    val status = json.optString("status", "")
+                    val reason = json.optString("reason", "")
+                    if (DeletedVideoRules.isDeletedPlayerStatus(status, reason)) {
+                        promptDeletedDialog(id)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }, 1200L)
+    }
+
+    private fun parseEvaluatedJsonString(raw: String?): JSONObject? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty() || text == "null") return null
+        return try {
+            val first = JSONTokener(text).nextValue()
+            val value = if (first is String) first else text
+            JSONObject(value)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** v1.51: “유튜브에서 삭제된 영상입니다. 앱에서도 안 뜨게 할까요?” 확인 창(숨기기 / 유지). */
+    private fun promptDeletedDialog(videoId: String) {
+        if (destroyed || isFinishing) return
+        val id = videoId.trim().ifBlank { currentVideoId }
+        if (!YouTubeParser.isValidVideoId(id) || id == deletedPromptedForId) return
+        deletedPromptedForId = id
+        val store = deletedStore ?: DeletedVideoStore(applicationContext).also { deletedStore = it }
+        store.markDeleted(id)
+        AlertDialog.Builder(this)
+            .setTitle("삭제된 영상")
+            .setMessage("유튜브에서 삭제된 영상입니다. 앱에서도 안 뜨게 할까요?")
+            .setPositiveButton("숨기기") { _, _ ->
+                store.hide(id)
+                toast("앱 목록에서 숨겼습니다")
+                if (!isFinishing) finish()
+            }
+            .setNegativeButton("유지") { _, _ ->
+                toast("앱 목록에 '삭제된 영상'으로 표시했습니다")
+            }
+            .show()
     }
 
     /**
@@ -1198,6 +1279,20 @@ class YouTubeWebActivity : AppCompatActivity() {
 
         private const val CLEAN_MODE_INJECTIONS = 4
         private const val QUALITY_BOOST_MAX_ATTEMPTS = 8
+
+        /** v1.51: watch 페이지의 플레이어 응답에서 상태·사유만 읽어옵니다(URL·쿠키 없음). */
+        private val PLAYER_STATUS_JS = """
+            (function(){
+              try {
+                var pr = null;
+                try { if (typeof ytInitialPlayerResponse !== 'undefined') pr = ytInitialPlayerResponse; } catch (e0) {}
+                if (!pr) { try { pr = window.ytInitialPlayerResponse; } catch (e1) {} }
+                if (!pr) return JSON.stringify({found:false});
+                var ps = pr.playabilityStatus || {};
+                return JSON.stringify({found:true, status: ps.status || '', reason: ps.reason || ''});
+              } catch (e) { return JSON.stringify({found:false}); }
+            })()
+        """.trimIndent()
 
         /** 재생 모드에서 추천/관련 영상/쇼츠/댓글/배너/하단 내비게이션을 숨기는 CSS 주입. */
         private val CLEAN_MODE_JS = """

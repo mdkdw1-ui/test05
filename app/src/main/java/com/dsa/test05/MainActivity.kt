@@ -71,6 +71,11 @@ class MainActivity : AppCompatActivity() {
     private var viewMode: ViewMode = ViewMode.DEFAULT
 
     private var displayedVideos: List<TravelVideo> = emptyList()
+    /** v1.51: 숨긴 영상을 제외한 전체 목록(카드·검색·재개 카드 공통 기준). */
+    private var visibleVideos: List<TravelVideo> = emptyList()
+    private lateinit var deletedStore: DeletedVideoStore
+    private var hiddenIds: Set<String> = emptySet()
+    private var deletedIds: Set<String> = emptySet()
     private var selectionMode: Boolean = false
     private val selectedIds = linkedSetOf<String>()
     private var pendingShared: PendingShared? = null
@@ -204,6 +209,8 @@ class MainActivity : AppCompatActivity() {
         val data = storage.loadData()
         folders = data.folders.toMutableList()
         videos = data.videos.toMutableList()
+        deletedStore = DeletedVideoStore(this)
+        loadDeletedMarks()
         loadUiPrefs()
         ensureSelectionValid()
 
@@ -377,6 +384,11 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshLoginBadge()
+        // v1.51: 재생 화면에서 “숨기기”를 골랐거나 돌아온 뒤 목록을 최신 숨김·삭제 표시로 다시 그립니다.
+        if (::deletedStore.isInitialized) {
+            loadDeletedMarks()
+            refreshVideos()
+        }
         syncPlaybackProgress()
         updateTvStatusUi()
         // 웹 재생 화면이 막 돌아오며 마지막 위치를 기록할 시간을 잠깐 준 뒤 한 번 더 맞춥니다.
@@ -446,6 +458,41 @@ class MainActivity : AppCompatActivity() {
         storage.saveData(BackupPayload(folders, videos))
     }
 
+    // ---------------------------------------------------------------- v1.51 삭제 영상 숨김
+
+    private fun loadDeletedMarks() {
+        hiddenIds = deletedStore.hiddenIds()
+        deletedIds = deletedStore.deletedIds()
+    }
+
+    /** 길게 누르기 메뉴의 “앱에서 숨기기”: 영구 숨김 목록에 추가하고 목록에서 즉시 뺍니다. */
+    private fun hideVideoFromList(video: TravelVideo) {
+        if (!YouTubeParser.isValidVideoId(video.videoId)) {
+            toast("숨길 수 있는 영상 ID가 없습니다")
+            return
+        }
+        deletedStore.hide(video.videoId)
+        loadDeletedMarks()
+        refreshVideos()
+        toast("앱 목록에서 숨겼습니다 · 백업·캐시 관리에서 되돌릴 수 있어요")
+    }
+
+    private fun promptRestoreHiddenVideos() {
+        val hiddenCount = hiddenIds.size
+        if (hiddenCount <= 0) return
+        AlertDialog.Builder(this)
+            .setTitle("숨긴 영상 되돌리기")
+            .setMessage("숨긴 영상 ${hiddenCount}개를 다시 목록에 표시할까요?")
+            .setPositiveButton("다시 보이기") { _, _ ->
+                val restored = deletedStore.restoreHidden()
+                loadDeletedMarks()
+                refreshAll()
+                toast("숨긴 영상 ${restored}개를 다시 표시했습니다")
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
     private fun currentFolder(): TripFolder? =
         if (selectedFolderId == VideoQuery.ALL_FOLDERS) null
         else folders.firstOrNull { it.id == selectedFolderId }
@@ -474,7 +521,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshAll() {
-        TvHotspotProxyServer.setCatalog(videos)
+        TvHotspotProxyServer.setCatalog(HiddenVideoRules.filterVisible(videos, hiddenIds))
         ensureSelectionValid()
         refreshChips()
         refreshVideos()
@@ -524,19 +571,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshVideos() {
-        val privateCount = videos.count { it.isPrivate }
-        val watchedCount = videos.count { it.watched }
-        val resumeCount = videos.count { it.hasResumePoint }
+        // v1.51: 숨긴 영상은 목록·검색·이어보기 카드·TV 목록 어디에도 뜨지 않습니다.
+        val visible = HiddenVideoRules.filterVisible(videos, hiddenIds)
+        visibleVideos = visible
+        val hiddenCount = HiddenVideoRules.hiddenCount(videos, hiddenIds)
+        val privateCount = visible.count { it.isPrivate }
+        val watchedCount = visible.count { it.watched }
+        val resumeCount = visible.count { it.hasResumePoint }
         statsText.text = buildString {
-            append("여행 ${folders.size}개 · 동영상 ${videos.size}개")
+            append("여행 ${folders.size}개 · 동영상 ${visible.size}개")
             if (privateCount > 0) append(" · 🔒 비공개 ${privateCount}개")
             if (watchedCount > 0) append(" · ✓ 시청 ${watchedCount}개")
             if (resumeCount > 0) append(" · ▶ 이어보기 ${resumeCount}개")
+            if (hiddenCount > 0) append(" · 🙈 숨김 ${hiddenCount}개")
         }
 
         val folderFilterId = currentFolder()?.id
         displayedVideos = VideoQuery.filterAndSort(
-            videos = videos,
+            videos = visible,
             folders = folders,
             sortMode = sortMode,
             searchQuery = searchQuery,
@@ -557,13 +609,14 @@ class MainActivity : AppCompatActivity() {
             selectionMode = selectionMode,
             selectedIds = selectedIds,
             showFolderName = selectedFolderId == VideoQuery.ALL_FOLDERS,
-            viewMode = viewMode
+            viewMode = viewMode,
+            deletedIds = deletedIds
         )
 
         val isEmpty = displayedVideos.isEmpty()
         emptyState.visibility = if (isEmpty) View.VISIBLE else View.GONE
         recycler.visibility = if (isEmpty) View.GONE else View.VISIBLE
-        if (isEmpty) updateEmptyState()
+        if (isEmpty) updateEmptyState(visible)
         refreshSelectionCount()
         updateResumeCard()
         updateTvStatusUi()
@@ -574,7 +627,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 가장 최근에 보던 영상을 목록 위 이어보기 카드로 보여 줍니다(선택 모드·후보 없음이면 숨김). */
     private fun updateResumeCard() {
-        val candidate = if (selectionMode) null else ResumeRules.mostRecentResume(videos, currentFolder()?.id)
+        val candidate = if (selectionMode) null else ResumeRules.mostRecentResume(visibleVideos, currentFolder()?.id)
         if (candidate == null) {
             resumeCard.visibility = View.GONE
             return
@@ -687,9 +740,9 @@ class MainActivity : AppCompatActivity() {
         }, "list-prefetch").start()
     }
 
-    private fun updateEmptyState() {
+    private fun updateEmptyState(visible: List<TravelVideo> = visibleVideos) {
         val folder = currentFolder()
-        val hasAnyInScope = videos.any { folder == null || it.folderId == folder.id }
+        val hasAnyInScope = visible.any { folder == null || it.folderId == folder.id }
         val filtering = searchQuery.isNotBlank() || privateOnly || unwatchedOnly || resumeOnly
         when {
             folders.isEmpty() -> {
@@ -1353,6 +1406,9 @@ class MainActivity : AppCompatActivity() {
             }
         )
         options.add("여러 개 선택" to { enterSelectionMode(video) })
+        if (YouTubeParser.isValidVideoId(video.videoId)) {
+            options.add("🙈 앱에서 숨기기" to { hideVideoFromList(video) })
+        }
         options.add("삭제" to { deleteVideosWithUndo(setOf(video.id)) })
 
         AlertDialog.Builder(this)
@@ -2016,19 +2072,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun showBackupMenu() {
         val date = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+        val hiddenCount = hiddenIds.size
+        val items = mutableListOf(
+            "백업 내보내기 (JSON 파일로 저장)",
+            "백업 가져오기 (JSON 파일 불러오기)",
+            "🧹 캐시 · 저장공간 정리"
+        )
+        if (hiddenCount > 0) items.add("🙈 숨긴 영상 ${hiddenCount}개 다시 보이기")
         AlertDialog.Builder(this)
             .setTitle("백업 · 캐시 관리")
-            .setItems(
-                arrayOf(
-                    "백업 내보내기 (JSON 파일로 저장)",
-                    "백업 가져오기 (JSON 파일 불러오기)",
-                    "🧹 캐시 · 저장공간 정리"
-                )
-            ) { _, which ->
+            .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> exportLauncher.launch("travel-videos-backup-$date.json")
                     1 -> importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                    else -> showStorageDialog()
+                    2 -> showStorageDialog()
+                    else -> if (hiddenCount > 0) promptRestoreHiddenVideos()
                 }
             }
             .show()
@@ -2102,19 +2160,22 @@ class MainActivity : AppCompatActivity() {
         private var selectedIds: Set<String> = emptySet()
         private var showFolderName: Boolean = false
         private var viewMode: ViewMode = ViewMode.DEFAULT
+        private var deletedIds: Set<String> = emptySet()
 
         fun submit(
             list: List<TravelVideo>,
             selectionMode: Boolean,
             selectedIds: Set<String>,
             showFolderName: Boolean,
-            viewMode: ViewMode
+            viewMode: ViewMode,
+            deletedIds: Set<String> = emptySet()
         ) {
             this.items = list
             this.selectionMode = selectionMode
             this.selectedIds = selectedIds
             this.showFolderName = showFolderName
             this.viewMode = viewMode
+            this.deletedIds = deletedIds
             notifyDataSetChanged()
         }
 
@@ -2161,17 +2222,23 @@ class MainActivity : AppCompatActivity() {
         private fun folderMeta(video: TravelVideo): String? =
             if (showFolderName) folderNameProvider(video.folderId).takeIf { it.isNotBlank() } else null
 
+        /** v1.51: 유튜브에서 삭제된 것으로 확인된 영상인지(목록에 유지한 경우 “삭제된 영상” 표시). */
+        private fun isDeleted(video: TravelVideo): Boolean =
+            video.videoId.isNotBlank() && video.videoId in deletedIds
+
         private fun bindLarge(holder: LargeHolder, video: TravelVideo) {
             holder.title.text = video.title
 
             val metaParts = mutableListOf<String>()
             if (video.recordedDate.isNotBlank()) metaParts.add("📅 ${video.recordedDate}")
             folderMeta(video)?.let { metaParts.add("📁 $it") }
+            if (isDeleted(video)) metaParts.add("🗑 삭제된 영상")
             if (video.isPrivate) metaParts.add("🔒 비공개")
             if (video.watched) metaParts.add("✓ 시청 완료")
             holder.meta.text = metaParts.joinToString(" · ")
             holder.meta.visibility = if (metaParts.isEmpty()) View.GONE else View.VISIBLE
 
+            holder.deletedBadge.visibility = if (isDeleted(video)) View.VISIBLE else View.GONE
             holder.privateBadge.visibility = if (video.isPrivate) View.VISIBLE else View.GONE
             holder.watchedBadge.visibility = if (video.watched) View.VISIBLE else View.GONE
             holder.memo.text = video.memo
@@ -2209,6 +2276,7 @@ class MainActivity : AppCompatActivity() {
             val metaParts = mutableListOf<String>()
             if (video.recordedDate.isNotBlank()) metaParts.add("📅 ${video.recordedDate}")
             folderMeta(video)?.let { metaParts.add("📁 $it") }
+            if (isDeleted(video)) metaParts.add("🗑 삭제된 영상")
             if (video.hasResumePoint) metaParts.add("▶ ${formatDuration(video.lastPositionMs)}")
             holder.meta.text = metaParts.joinToString(" · ")
             holder.meta.visibility = if (metaParts.isEmpty()) View.GONE else View.VISIBLE
@@ -2245,6 +2313,7 @@ class MainActivity : AppCompatActivity() {
 
             val metaParts = mutableListOf<String>()
             if (video.recordedDate.isNotBlank()) metaParts.add(video.recordedDate)
+            if (isDeleted(video)) metaParts.add("🗑 삭제된 영상")
             if (video.isPrivate) metaParts.add("🔒")
             if (video.hasResumePoint) metaParts.add("▶ ${formatDuration(video.lastPositionMs)}")
             holder.meta.text = metaParts.joinToString(" · ")
@@ -2269,6 +2338,7 @@ class MainActivity : AppCompatActivity() {
             val copy: ImageButton = view.findViewById(R.id.btnCopyLink)
             val share: ImageButton = view.findViewById(R.id.btnShareVideo)
             val privateBadge: TextView = view.findViewById(R.id.privateBadge)
+            val deletedBadge: TextView = view.findViewById(R.id.deletedBadge)
             val watchedBadge: TextView = view.findViewById(R.id.watchedBadge)
             val resumeBadge: TextView = view.findViewById(R.id.resumeBadge)
             val durationBadge: TextView = view.findViewById(R.id.durationBadge)

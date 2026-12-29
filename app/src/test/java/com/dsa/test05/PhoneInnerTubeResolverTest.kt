@@ -847,4 +847,62 @@ class PhoneInnerTubeResolverTest {
         assertFalse(dirty.contains("/"))
         assertFalse(dirty.contains("="))
     }
+
+    // ---------------------------------------------------------------- v1.51 삭제된 영상 감지
+
+    @Test
+    fun evaluateResponseDeletedVideoReturnsVideoDeletedStatus() {
+        val client = PhoneInnerTubeResolver.CLIENTS.first()
+        val body = playerJson(
+            status = "ERROR",
+            reason = "This video is no longer available because the YouTube account associated with this video has been terminated.",
+            withStreaming = false
+        )
+        val outcome = PhoneInnerTubeResolver.evaluateResponse(body, null, 120L, client, allowFastStart360 = true)
+        assertTrue(outcome is PhoneInnerTubeOutcome.Failure)
+        val f = outcome as PhoneInnerTubeOutcome.Failure
+        assertEquals(PhoneInnerTubeResolver.STATUS_VIDEO_DELETED, f.status)
+        assertEquals("DELETED", f.detail)
+        assertEquals("TVHTML5", f.client)
+    }
+
+    @Test
+    fun evaluateResponsePrivateGeoAndBotErrorsAreNotDeleted() {
+        val client = PhoneInnerTubeResolver.CLIENTS.first()
+        val privateBody = playerJson(status = "UNPLAYABLE", reason = "This video is private", withStreaming = false)
+        val p = PhoneInnerTubeResolver.evaluateResponse(privateBody, null, 10L, client) as PhoneInnerTubeOutcome.Failure
+        assertFalse(p.status == PhoneInnerTubeResolver.STATUS_VIDEO_DELETED)
+
+        val geoBody = playerJson(
+            status = "UNPLAYABLE",
+            reason = "The uploader has not made this video available in your country",
+            withStreaming = false
+        )
+        val g = PhoneInnerTubeResolver.evaluateResponse(geoBody, null, 10L, client) as PhoneInnerTubeOutcome.Failure
+        assertFalse(g.status == PhoneInnerTubeResolver.STATUS_VIDEO_DELETED)
+
+        val botBody = playerJson(
+            status = "LOGIN_REQUIRED",
+            reason = "Sign in to confirm you're not a bot",
+            withStreaming = false
+        )
+        val b = PhoneInnerTubeResolver.evaluateResponse(botBody, null, 10L, client) as PhoneInnerTubeOutcome.Failure
+        assertEquals(PhoneInnerTubeResolver.STATUS_BOT_CHECK, b.status)
+        assertFalse(b.status == PhoneInnerTubeResolver.STATUS_VIDEO_DELETED)
+    }
+
+    @Test
+    fun resolveStopsOnDeletedAndReturnsVideoDeleted() {
+        // 삭제 응답은 확정 신호이므로 첫 클라이언트에서 바로 중단하고 성공으로 오인하지 않는다.
+        val clock = FakeClock()
+        val deletedBody = playerJson(status = "ERROR", reason = "Video unavailable", withStreaming = false)
+        val fetcher = FakeFetcher(clock, listOf(ServerHttpResult(200, deletedBody) to 50L))
+        val outcome = resolveWith(fetcher, clock)
+        assertTrue(outcome is PhoneInnerTubeOutcome.Failure)
+        val f = outcome as PhoneInnerTubeOutcome.Failure
+        assertEquals(PhoneInnerTubeResolver.STATUS_VIDEO_DELETED, f.status)
+        assertEquals(1, fetcher.calls.size)
+        assertEquals("VIDEO_DELETED_50ms", PhoneInnerTubeResolver.diagToken(outcome))
+        assertFalse(f.toString().contains(sapisid))
+    }
 }

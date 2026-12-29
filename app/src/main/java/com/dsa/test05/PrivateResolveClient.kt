@@ -115,6 +115,8 @@ object PrivateResolveClient {
     const val STATUS_ERROR = "SERVER_ERROR"
     const val STATUS_TIMEOUT = "SERVER_TIMEOUT"
     const val STATUS_NOT_FOUND = "SERVER_404"
+    /** v1.51: 유튜브에서 삭제·제거된 영상(서버 응답의 삭제 오류 문구로 확인). */
+    const val STATUS_VIDEO_DELETED = DeletedVideoRules.STATUS_VIDEO_DELETED
     const val STATUS_COOKIE_OK = "COOKIE_OK"
     const val STATUS_COOKIE_MISSING_AUTH = "COOKIE_MISSING_AUTH"
     const val STATUS_COOKIE_INVALID = "COOKIE_INVALID"
@@ -200,6 +202,15 @@ object PrivateResolveClient {
                 "UNAUTHORIZED" -> STATUS_401
                 "DISABLED" -> STATUS_DISABLED
                 else -> STATUS_ERROR
+            }
+            // v1.51: 삭제된 영상만 별도 상태로 올립니다. 쿠키 만료·로그인·타임아웃·일시적 오류는 제외합니다.
+            if (status == STATUS_ERROR) {
+                val detail = root.optString("detail", "")
+                val errIsDeleted = err.contains("VIDEO_DELETED") || err == "DELETED" ||
+                    err.contains("VIDEO_REMOVED") || err == "REMOVED" || err == "NO_LONGER_AVAILABLE"
+                if (errIsDeleted || DeletedVideoRules.isDeletedErrorText(detail)) {
+                    return ServerResolveOutcome.Failure(STATUS_VIDEO_DELETED, statusCode, "VIDEO_DELETED")
+                }
             }
             return ServerResolveOutcome.Failure(status, statusCode, err)
         }

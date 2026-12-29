@@ -870,4 +870,49 @@ class PrivateResolveClientTest {
             assertFalse("leaked $secret in: $log", log.contains(secret))
         }
     }
+
+    // ---------------------------------------------------------------- v1.51 삭제된 영상 감지
+
+    @Test
+    fun deletedVideoServerDetailMapsToVideoDeleted() {
+        val body = errorJson(
+            "YTDLP_ERROR",
+            "ERROR: [youtube] dQw4w9WgXcQ: Video unavailable. This video has been removed by the uploader"
+        )
+        val outcome = PrivateResolveClient.parseResponse(502, body)
+        assertTrue(outcome is ServerResolveOutcome.Failure)
+        val f = outcome as ServerResolveOutcome.Failure
+        assertEquals(PrivateResolveClient.STATUS_VIDEO_DELETED, f.status)
+        assertEquals("VIDEO_DELETED", f.serverError)
+        assertFalse(f.serverError.contains("://"))
+    }
+
+    @Test
+    fun deletedVideoErrorTokenMapsToVideoDeleted() {
+        val f = PrivateResolveClient.parseResponse(200, errorJson("VIDEO_DELETED", "")) as ServerResolveOutcome.Failure
+        assertEquals(PrivateResolveClient.STATUS_VIDEO_DELETED, f.status)
+        assertEquals("VIDEO_DELETED", f.serverError)
+    }
+
+    @Test
+    fun cookieTimeoutPrivateAndGenericErrorsAreNotTreatedAsDeleted() {
+        val cases = listOf(
+            errorJson("COOKIE_REQUIRED", "This video is no longer available. Sign in required"),
+            errorJson("YTDLP_ERROR", "yt-dlp timed out after 25s"),
+            errorJson(
+                "YTDLP_ERROR",
+                "ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video"
+            ),
+            errorJson("YTDLP_ERROR", "ERROR: [youtube] x: Video unavailable. Please try again"),
+            errorJson("YTDLP_ERROR", "HTTP Error 403: Forbidden"),
+            errorJson("YTDLP_ERROR", "Connection reset by peer")
+        )
+        cases.forEach { body ->
+            val f = PrivateResolveClient.parseResponse(502, body) as ServerResolveOutcome.Failure
+            assertFalse("must not be deleted: $body", f.status == PrivateResolveClient.STATUS_VIDEO_DELETED)
+        }
+        // 서버 API 자체의 404(엔드포인트 없음)도 삭제가 아니다.
+        val api404 = PrivateResolveClient.parseResponse(404, "<html>not found</html>") as ServerResolveOutcome.Failure
+        assertFalse(api404.status == PrivateResolveClient.STATUS_VIDEO_DELETED)
+    }
 }
