@@ -96,6 +96,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSelectAll: MaterialButton
     private lateinit var btnBulkMove: MaterialButton
     private lateinit var btnBulkDelete: MaterialButton
+    private lateinit var btnBulkMore: MaterialButton
     private lateinit var btnCancelSelection: MaterialButton
     private lateinit var btnSelectMode: MaterialButton
     private lateinit var fabAddVideo: ExtendedFloatingActionButton
@@ -253,6 +254,7 @@ class MainActivity : AppCompatActivity() {
         btnSelectAll = findViewById(R.id.btnSelectAll)
         btnBulkMove = findViewById(R.id.btnBulkMove)
         btnBulkDelete = findViewById(R.id.btnBulkDelete)
+        btnBulkMore = findViewById(R.id.btnBulkMore)
         btnCancelSelection = findViewById(R.id.btnCancelSelection)
         btnSelectMode = findViewById(R.id.btnSelectMode)
         fabAddVideo = findViewById(R.id.fabAddVideo)
@@ -316,6 +318,7 @@ class MainActivity : AppCompatActivity() {
         }
         btnBulkMove.setOnClickListener { promptBulkMove() }
         btnBulkDelete.setOnClickListener { promptBulkDelete() }
+        btnBulkMore.setOnClickListener { promptBulkMore() }
         btnCancelSelection.setOnClickListener { exitSelectionMode() }
 
         chipPrivateOnly.setOnCheckedChangeListener { _, checked ->
@@ -868,6 +871,7 @@ class MainActivity : AppCompatActivity() {
         btnSelectAll.text = if (allSelected) "전체 해제" else "전체 선택"
         btnBulkMove.isEnabled = selectedIds.isNotEmpty()
         btnBulkDelete.isEnabled = selectedIds.isNotEmpty()
+        btnBulkMore.isEnabled = selectedIds.isNotEmpty()
     }
 
     private fun promptBulkMove() {
@@ -911,6 +915,111 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("삭제") { _, _ ->
                 exitSelectionMode()
                 deleteVideosWithUndo(ids)
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    // ---------------------------------------------------------------- v1.52 선택 모드 일괄 동작
+
+    /** 선택한 영상들에 시청 완료/미시청 되돌리기·링크 복사·공유·숨기기를 한 번에 적용합니다. */
+    private fun promptBulkMore() {
+        val ids = selectedIds.toSet()
+        if (ids.isEmpty()) {
+            toast("동작할 동영상을 선택해 주세요")
+            return
+        }
+        val options = arrayOf(
+            "✓ 시청 완료로 표시",
+            "○ 미시청으로 되돌리기",
+            "🔗 링크 모두 복사",
+            "📤 공유",
+            "🙈 앱에서 숨기기"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("선택한 ${ids.size}개 동영상")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> bulkSetWatched(ids, true)
+                    1 -> bulkSetWatched(ids, false)
+                    2 -> bulkCopyLinks(ids)
+                    3 -> {
+                        val body = BulkActionRules.shareText(videos, ids)
+                        if (body.isBlank()) {
+                            toast("공유할 동영상이 없습니다")
+                        } else {
+                            exitSelectionMode()
+                            shareText(body)
+                        }
+                    }
+                    4 -> promptBulkHide(ids)
+                }
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun bulkSetWatched(ids: Set<String>, watched: Boolean) {
+        val result = BulkActionRules.setWatched(videos, ids, watched, System.currentTimeMillis())
+        if (result.changed.isEmpty()) {
+            toast(if (watched) "이미 시청 완료된 영상입니다" else "이미 미시청인 영상입니다")
+            return
+        }
+        for ((_, old) in result.changed) PlaybackStore.clear(this, old.videoId)
+        videos = result.videos.toMutableList()
+        exitSelectionMode()
+        save()
+        refreshAll()
+        val message = if (watched) {
+            "${result.changed.size}개를 시청 완료로 표시했습니다"
+        } else {
+            "${result.changed.size}개를 미시청으로 되돌렸습니다"
+        }
+        Snackbar.make(rootLayout, message, Snackbar.LENGTH_LONG)
+            .setAction("되돌리기") {
+                val restore = result.changed.associate { (_, old) -> old.id to old }
+                for (i in videos.indices) {
+                    val old = restore[videos[i].id] ?: continue
+                    videos[i] = old
+                }
+                save()
+                refreshAll()
+            }
+            .show()
+    }
+
+    private fun bulkCopyLinks(ids: Set<String>) {
+        val text = BulkActionRules.linksOnly(videos, ids)
+        if (text.isBlank()) {
+            toast("복사할 링크가 없습니다")
+            return
+        }
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(ClipData.newPlainText("유튜브 링크", text))
+        toast("링크 ${text.lines().size}개를 복사했습니다")
+    }
+
+    private fun promptBulkHide(ids: Set<String>) {
+        val hideable = BulkActionRules.hideableIds(videos, ids)
+        if (hideable.isEmpty()) {
+            toast("숨길 수 있는 영상 ID가 없습니다")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("앱에서 숨기기")
+            .setMessage("선택한 영상 ${hideable.size}개를 앱 목록에서 숨길까요?\n백업·캐시 관리에서 다시 보이게 할 수 있습니다.")
+            .setPositiveButton("숨기기") { _, _ ->
+                val added = deletedStore.hideAll(hideable)
+                loadDeletedMarks()
+                exitSelectionMode()
+                refreshAll()
+                Snackbar.make(rootLayout, "영상 ${added}개를 앱에서 숨겼습니다", Snackbar.LENGTH_LONG)
+                    .setAction("되돌리기") {
+                        deletedStore.unhide(hideable)
+                        loadDeletedMarks()
+                        refreshAll()
+                    }
+                    .show()
             }
             .setNegativeButton("취소", null)
             .show()

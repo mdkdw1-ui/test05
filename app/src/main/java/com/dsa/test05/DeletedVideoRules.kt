@@ -238,6 +238,29 @@ class DeletedVideoStore(context: Context) {
             .apply()
     }
 
+    /** v1.52: 여러 영상 ID 를 한 번에 숨김 목록에 추가합니다(잘못된 ID 무시). 새로 추가된 개수를 반환합니다. */
+    fun hideAll(videoIds: Collection<String>): Int {
+        var raw = prefs.getString(KEY_HIDDEN, null)
+        var added = 0
+        for (id in videoIds) {
+            val trimmed = id.trim()
+            if (!YouTubeParser.isValidVideoId(trimmed)) continue
+            if (trimmed !in HiddenVideoRules.parseIds(raw)) added++
+            raw = HiddenVideoRules.withId(raw, trimmed)
+        }
+        prefs.edit().putString(KEY_HIDDEN, raw ?: "").apply()
+        return added
+    }
+
+    /** v1.52: 숨김 목록에서 지정한 영상 ID 만 다시 보이게 합니다(삭제 표시는 그대로 둠). 되돌린 개수를 반환합니다. */
+    fun unhide(videoIds: Collection<String>): Int {
+        val current = HiddenVideoRules.parseIds(prefs.getString(KEY_HIDDEN, null))
+        val targets = videoIds.map { it.trim() }.filter { it in current }.toSet()
+        if (targets.isEmpty()) return 0
+        prefs.edit().putString(KEY_HIDDEN, HiddenVideoRules.serializeIds(current - targets)).apply()
+        return targets.size
+    }
+
     /** 숨긴 영상을 모두 다시 보이게 합니다(삭제 표시도 함께 해제). 되돌린 개수를 반환합니다. */
     fun restoreHidden(): Int {
         val hidden = hiddenIds()

@@ -684,6 +684,23 @@
                 android:textSize="12sp" />
 
             <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnBulkMore"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:minHeight="36dp"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:contentDescription="선택한 동영상 더보기"
+                android:text="⋯"
+                android:textSize="16sp" />
+
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnBulkDelete"
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
